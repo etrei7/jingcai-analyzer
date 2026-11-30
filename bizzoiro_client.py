@@ -971,7 +971,7 @@ def intl_debug():
 # 探测「有没有按场次取赔率的端点」用的缓存，避免每次 /health 都打外网
 _PROBE_EID = ''
 _PROBE_CACHE = {'ts': 0.0, 'eid': '', 'data': {}}
-_PROBE_PATHS = ('/events/%s/', '/odds/%s/?market=1x2&outcome=HOME', '/odds/%s/?market=moneyline')
+_PROBE_PATHS = ('/events/%s/', '/events/?limit=2')
 
 
 def probe_odds_endpoints(eid, max_age=900):
@@ -1003,12 +1003,22 @@ def probe_odds_endpoints(eid, max_age=900):
                                                                   len(j['odds']) if hasattr(j['odds'], '__len__') else '?')]
                     okeys = [k for k in j.keys() if str(k).startswith('odds')]
                     if okeys:
-                        fmt = out.setdefault('_odds_fields', {})
+                        fmt = out.setdefault('_odds_fields', {}).setdefault(path, {})
                         for ok in okeys:
                             try:
                                 fmt[ok] = j.get(ok)
                             except Exception:
                                 pass
+                elif isinstance(j, list):
+                    is_list = True
+                    n = len(j)
+                    if j and isinstance(j[0], dict):
+                        keys = sorted(str(k) for k in j[0].keys())
+                        okeys = [k for k in j[0].keys() if str(k).startswith('odds')]
+                        if okeys:
+                            fmt = out.setdefault('_odds_fields', {}).setdefault(path, {})
+                            for ok in okeys:
+                                fmt[ok] = j[0].get(ok)
                 elif isinstance(j, list):
                     is_list = True
                     n = len(j)
