@@ -571,6 +571,16 @@ def _hit_board_safe(matches, min_prob=0.65, limit=5):
 
 @app.route('/api/analyze', methods=['POST'])
 def analyze_data():
+    try:
+        return _analyze_data_impl()
+    except Exception:
+        import traceback as _tb
+        logging.exception('[analyze] 崩溃')
+        return jsonify({'success': False,
+                        'error': _tb.format_exc()[-1200:]}), 500
+
+
+def _analyze_data_impl():
     data = request.get_json(silent=True) or {}
 
     # 路径1：竞彩官方数据直接分析
