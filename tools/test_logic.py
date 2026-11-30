@@ -239,6 +239,33 @@ def main():
     ph1, _, pa1 = an._ah_probs_from_lambdas(1.6, 1.1, -1.0)
     check('主让一球后让胜概率下降', ph1 < ph0 and pa1 > pa0, (ph1, ph0, pa1, pa0))
 
+    # [11] 命中优先（HIT_MODE）：方向与榜单都按概率取，不再按 EV 取
+    mc_hit = {'p_home': 0.60, 'p_draw': 0.22, 'p_away': 0.18,
+              'lam_h': 1.8, 'lam_a': 0.9, 'weight': 0.2}
+    m_hit = {'match_id': 'T1', 'home_team': 'A', 'away_team': 'B',
+             'win_odds': 1.55, 'draw_odds': 3.9, 'lose_odds': 5.0}
+    hp = an.build_hit_picks(m_hit, mc_hit)
+    check('HIT 有候选', len(hp) >= 1, hp)
+    top = hp[0] if hp else {}
+    check('HIT 取命中最高边', top.get('market') == '1X2' and top.get('label') == '\u80dc', top)
+    check('HIT 概率过线', top.get('prob', 0) >= an.HIT_FLOOR['1X2'], top.get('prob'))
+    check('HIT 带期望标注', 'hit_note' in top, top.get('hit_note'))
+    check('HIT 概率取市场与模型较大者', abs(top.get('prob', 0) - 0.60) < 0.05, top.get('prob'))
+    # 异常概率（模型 75%、市场隐含 34%）必须被拦截，不能刷出假命中
+    mc_bad = dict(mc_hit, p_home=0.75, p_draw=0.15, p_away=0.10)
+    m_bad = {'match_id': 'T2', 'home_team': 'A', 'away_team': 'B',
+             'win_odds': 2.60, 'draw_odds': 3.4, 'lose_odds': 2.9}
+    check('HIT 异常概率被拦', an.build_hit_picks(m_bad, mc_bad) == [], an.build_hit_picks(m_bad, mc_bad))
+    # 半全场要能出票：市场把「胜胜」压到 1.40
+    m_hf = dict(m_hit, hafu_hh=1.40, hafu_hd=4.2, hafu_ha=9.0, hafu_dh=6.5,
+                hafu_dd=6.0, hafu_da=9.5, hafu_ah=9.5, hafu_ad=9.0, hafu_aa=8.0)
+    hf = an.build_hit_picks(m_hf, mc_hit)
+    check('HIT 含半全场', any(p['market'] == 'HTFT' for p in hf), hf)
+    # hit_board 用 hit_picks 展开，且负期望行标 no_bet
+    board = an.hit_board([dict(m_hit, hit_picks=hp)], min_prob=0.55, limit=8)
+    check('HIT 榜单用 hit_picks', len(board) >= 1 and board[0]['market'] == '1X2', board[:1])
+    check('HIT 负期望标 no_bet', all(r['no_bet'] for r in board if r['ev'] < 0), board[:1])
+
     print('RESULT:', 'FAIL' if FAIL else 'ALL OK')
     return 1 if FAIL else 0
 
