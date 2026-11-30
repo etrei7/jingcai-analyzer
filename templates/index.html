@@ -497,6 +497,26 @@ img,svg,table{max-width:100%}
 .decision-bar[data-state="waiting"]{border-left-color:var(--border)}
 /* 推荐闸门说明条：告诉用户"哪些玩法被历史评估拿掉了、为什么" */
 .policy-note{margin:0 0 12px;padding:9px 13px;border-radius:10px;background:var(--amber-soft);border:1px solid var(--amber-border);color:var(--amber-text);font-size:0.68rem;line-height:1.75;overflow-wrap:anywhere}
+.hit-board{margin:0 0 12px;padding:10px 13px;border-radius:10px;background:rgba(16,185,129,.07);border:1px solid rgba(16,185,129,.28)}
+.hb-head{display:flex;flex-wrap:wrap;align-items:baseline;gap:8px;margin-bottom:6px}
+.hb-title{font-weight:700;font-size:0.76rem;color:#047857}
+.hb-sub{font-size:0.62rem;color:var(--text-muted);line-height:1.5}
+.hb-list{display:flex;flex-direction:column;gap:3px}
+.hb-row{display:grid;grid-template-columns:56px 1fr auto auto auto;gap:8px;align-items:center;font-size:0.66rem;padding:3px 0;border-top:1px dashed rgba(16,185,129,.18)}
+.hb-row:first-child{border-top:none}
+.hb-num{color:var(--text-muted);font-variant-numeric:tabular-nums}
+.hb-teams{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.hb-buy{font-weight:600;color:#047857;white-space:nowrap}
+.hb-prob{font-variant-numeric:tabular-nums;white-space:nowrap}
+.hb-ev{font-variant-numeric:tabular-nums;white-space:nowrap;color:var(--text-muted)}
+.hb-neg .hb-buy,.hb-neg .hb-prob{color:#94a3b8}
+.hb-foot{margin-top:6px;font-size:0.6rem;color:var(--text-muted);line-height:1.6}
+@media(max-width:640px){
+  .hb-row{grid-template-columns:1fr auto;row-gap:2px}
+  .hb-num{display:none}
+  .hb-teams{grid-column:1/-1;white-space:normal}
+  .hb-ev{grid-column:2;text-align:right}
+}
 .policy-note .link-btn{margin-left:2px}
 .db-left{flex:0 0 200px;min-width:0;display:flex;flex-direction:column;justify-content:center;gap:5px}
 .db-state-row{display:flex;align-items:center;gap:7px}
@@ -779,6 +799,16 @@ img,svg,table{max-width:100%}
 
     <!-- 推荐闸门说明：被历史评估移除的玩法在此列明，不做黑箱 -->
     <div class="policy-note" id="policyNote" style="display:none"></div>
+
+    <!-- 高命中候选：只按命中概率排序（与 Edge 榜互补：一个追胜率、一个追期望） -->
+    <div class="hit-board" id="hitBoard" style="display:none">
+      <div class="hb-head">
+        <span class="hb-title">高命中候选</span>
+        <span class="hb-sub">只按命中概率排序，赔率必然低；与 Edge 榜相反，这里不保证期望为正</span>
+      </div>
+      <div class="hb-list" id="hitBoardList"></div>
+      <div class="hb-foot" id="hitBoardNote"></div>
+    </div>
 
     <!-- Edge 差值榜：模型与市场分歧最大的几场，附同类场次历史命中率 -->
     <div class="edge-board" id="edgeBoard" style="display:none">
@@ -2660,6 +2690,37 @@ function renderPolicyNote(policy){
   box.style.display = 'block';
 }
 
+/* 高命中候选：回答"想提胜率该买哪几场"。
+   与 Edge 榜是一对反义词——这里赔率低、命中率高，但期望可能为负，
+   所以每行都标 EV，负期望的一律灰显并写明"追胜率，不是追期望"。 */
+function renderHitBoard(rows){
+  var box = document.getElementById('hitBoard');
+  var list = document.getElementById('hitBoardList');
+  var note = document.getElementById('hitBoardNote');
+  if(!box || !list) return;
+  rows = rows || [];
+  if(!rows.length){ box.style.display = 'none'; return; }
+  var html = rows.map(function(r){
+    var neg = (r.ev != null && r.ev < 0);
+    var evTxt = (r.ev_pct != null) ? ((r.ev_pct > 0 ? '+' : '') + r.ev_pct + '%') : '—';
+    return '<div class="hb-row' + (neg ? ' hb-neg' : '') + '">'
+      + '<span class="hb-num">' + esc(r.match_id || '') + '</span>'
+      + '<span class="hb-teams">' + esc(r.home_team || '') + ' vs ' + esc(r.away_team || '') + '</span>'
+      + '<span class="hb-buy">' + esc(r.text || '') + '</span>'
+      + '<span class="hb-prob">命中 ' + (r.prob_pct != null ? r.prob_pct + '%' : '—') + '</span>'
+      + '<span class="hb-ev">期望 ' + esc(evTxt) + '</span>'
+      + '</div>';
+  }).join('');
+  list.innerHTML = html;
+  if(note){
+    var anyNeg = rows.some(function(r){ return r.ev != null && r.ev < 0; });
+    note.textContent = anyNeg
+      ? '灰显的几行期望为负：命中率高不等于能赚钱，长期按这种赔率下注会亏抽水。只在你明确"要胜率不要期望"时参考。'
+      : '这些注的期望也为正，属于罕见的"又稳又值"，但仍受样本与伤病信息限制，建议小注。';
+  }
+  box.style.display = 'block';
+}
+
 function renderDecisionBar(report, recs){
   dbLastReport = report || null;
   dbLastRecs = recs || null;
@@ -2891,6 +2952,7 @@ function showData(data){
   // 首屏决策条：消费后端已生成的 daily_report（此前被丢弃），不产生新的计算口径
   renderDecisionBar(data.daily_report, data.recommendations);
   renderPolicyNote(data.policy);
+  renderHitBoard(data.hit_board);
   renderEdgeBoard(data.edge_board);   // 首屏可见：今天哪几场模型与市场分歧最大
   loadValueStats();
   allTotalGoals = {};
