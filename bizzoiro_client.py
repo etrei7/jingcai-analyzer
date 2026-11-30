@@ -971,8 +971,7 @@ def intl_debug():
 # 探测「有没有按场次取赔率的端点」用的缓存，避免每次 /health 都打外网
 _PROBE_EID = ''
 _PROBE_CACHE = {'ts': 0.0, 'eid': '', 'data': {}}
-_PROBE_PATHS = ('/events/%s/', '/odds/%s/', '/odds/%s/?market=1x2', '/odds/%s/?market=1x2&limit=200',
-                '/odds/%s/?limit=200', '/odds/%s/?bookmaker=bet365')
+_PROBE_PATHS = ('/events/%s/', '/odds/%s/?market=1x2&outcome=HOME', '/odds/%s/?market=moneyline')
 
 
 def probe_odds_endpoints(eid, max_age=900):
@@ -997,8 +996,11 @@ def probe_odds_endpoints(eid, max_age=900):
             try:
                 j = r.json()
                 if isinstance(j, dict):
-                    keys = sorted(str(k) for k in j.keys())[:12]
+                    keys = sorted(str(k) for k in j.keys())
                     n = 1
+                    if 'odds' in j:
+                        keys = keys + ['[odds type=%s len=%s]' % (type(j['odds']).__name__,
+                                                                  len(j['odds']) if hasattr(j['odds'], '__len__') else '?')]
                 elif isinstance(j, list):
                     is_list = True
                     n = len(j)
