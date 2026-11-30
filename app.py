@@ -1002,6 +1002,7 @@ def health():
         import bizzoiro_client
         info['bzzoiro'] = bizzoiro_client.api_probe()
         info['intl_odds'] = bizzoiro_client.intl_debug()
+        info['enrich'] = bizzoiro_client.enrich_state()
     except Exception:
         pass
     return jsonify(info)
