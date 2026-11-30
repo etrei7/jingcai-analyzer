@@ -208,12 +208,30 @@ def _build_payload():
         logger.warning('[cache] 保存预测/统计失败: %s', e)
         history_stats = {}
 
+    # 推荐闸门：与 /api/analyze 同一套规则（历史评估 pause/suspect 的玩法不进推荐）。
+    # 服务端页面（/api/data）也必须过闸门，否则会出现"浏览器看到被拦、服务器页面照样推荐"。
+    policy_info = None
+    try:
+        from reco_policy import apply_policy
+        recommendations, total_goals_recs, value_recs, policy_info = apply_policy(
+            recommendations, total_goals_recs, value_recs)
+    except Exception as e:
+        logger.warning('[cache] 推荐闸门失败（按原样展示）: %s', e)
+
     try:
         from daily_report import build_report
-        daily_report = build_report(analyzed, recommendations, value_recs, {'source': source})
+        daily_report = build_report(analyzed, recommendations, value_recs,
+                                    {'source': source}, policy=policy_info)
     except Exception as e:
         logger.warning('[cache] daily_report 失败: %s', e)
         daily_report = None
+
+    try:
+        from analysis import hit_board as _hit_board
+        hit_board = _hit_board(analyzed)
+    except Exception as e:
+        logger.warning('[cache] hit_board 失败: %s', e)
+        hit_board = None
 
     try:
         from edge_board import build_board
@@ -229,6 +247,8 @@ def _build_payload():
         'value_recs': value_recs,
         'daily_report': daily_report,
         'edge_board': edge_board,
+        'hit_board': hit_board,
+        'policy': policy_info,
         'history_stats': history_stats,
         'stats': {
             'total_matches': len(analyzed),
