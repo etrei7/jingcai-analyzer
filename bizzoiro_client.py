@@ -835,15 +835,10 @@ def fetch_intl_odds_for_matches(matches, max_matches=6):
         eid = str(m.get('bz_event_id') or m.get('raw_event_id', '') or '')
         if not eid.isdigit():
             continue
-        try:
-            r = requests.get(f'{BASE_URL}/odds/', headers=_headers(),
-                             params={'match': eid, 'market': '1x2', 'limit': 50}, timeout=12)
-            r.raise_for_status()
-            records = r.json().get('results', [])
-        except Exception:
-            continue
+        records, tried, param_used = _fetch_event_odds(eid, _SIDE)
         done += 1
         if not records:
+            logger.info('[Bzzoiro] 事件 %s 无可用国际赔率（尝试 %s）', eid, tried)
             continue
 
         # ① 记录自带事件标识时严格过滤（字段名各版本不同，逐个试）
@@ -884,6 +879,15 @@ def fetch_intl_odds_for_matches(matches, max_matches=6):
         if not bookmakers:
             continue
 
+        # ③ 合理性：三家最优赔率拼出来的隐含概率和必须接近 1（真实市场 0.90~1.12）。
+        # 若拿的是别场报价（例如 5.07/4.13/3.0 → 0.77），直接判为不可用。
+        _best_tmp = {k: max([b[k]['odds'] for b in bookmakers if b.get(k, {}).get('odds')] or [0])
+                     for k in ('home', 'draw', 'away')}
+        if not _plausible_best(_best_tmp):
+            logger.warning('[Bzzoiro] 事件 %s 的国际赔率隐含概率和异常（%.3f），疑似别场数据，已丢弃',
+                           eid, _implied_sum(_best_tmp))
+            continue
+
         # ② 串场指纹：不同事件拿到完全相同的报价，只可能是上游没按场次过滤
         sig = _odds_signature(bookmakers)
         if sig in seen_sig and seen_sig[sig] != eid:
@@ -919,7 +923,9 @@ def fetch_intl_odds_for_matches(matches, max_matches=6):
             'best': {'home': _best('home'), 'draw': _best('draw'), 'away': _best('away')},
             'movement': {'trend': trend, 'pressure_side': pressure_side},
             'count': len(bookmakers),
-            'meta': {'raw': len(records), 'filter': filter_field, 'verified': bool(filter_field)}
+            'meta': {'raw': len(records), 'filter': filter_field,
+                     'verified': bool(filter_field), 'param': param_used,
+                     'implied_sum': round(_implied_sum(_best_tmp), 3)}
         }
 
     logger.info(f'[Bzzoiro] {len(intl)} 场国际赔率对比（丢弃串场 {dup_dropped} 场）')
@@ -929,6 +935,67 @@ def fetch_intl_odds_for_matches(matches, max_matches=6):
 # 记录里可能带的事件标识字段（不同上游版本命名不一）
 _EVENT_ID_KEYS = ('match', 'match_id', 'matchId', 'event', 'event_id', 'eventId',
                   'fixture', 'fixture_id', 'fixtureId')
+
+# /odds/ 的场次过滤参数名：文档写 match，但实测该名会被忽略（返回全量最近 50 条）。
+# 逐个试，命中即用；把实际生效的参数名写进 meta，便于以后排查。
+_ODDS_PARAM_NAMES = ('match', 'event', 'match_id', 'fixture')
+
+
+def _implied_sum(best):
+    """三家「各公司最优」拼出来的隐含概率和。真实市场通常在 0.90~1.12。"""
+    vals = [best.get(k) for k in ('home', 'draw', 'away')]
+    if not all(vals):
+        return 0.0
+    try:
+        return sum(1.0 / float(v) for v in vals)
+    except (TypeError, ValueError, ZeroDivisionError):
+        return 0.0
+
+
+def _plausible_best(best, lo=0.90, hi=1.12):
+    s = _implied_sum(best)
+    return lo <= s <= hi
+
+
+def _fetch_event_odds(eid, side_map):
+    """按候选参数名逐个请求，返回 (records, tried, param_used)。
+
+    只有「拿到的报价合理」才接受，避免把上游的全量列表当成这场的数据。
+    """
+    tried = []
+    for name in _ODDS_PARAM_NAMES:
+        try:
+            r = requests.get(f'{BASE_URL}/odds/', headers=_headers(),
+                             params={name: eid, 'market': '1x2', 'limit': 50}, timeout=12)
+            r.raise_for_status()
+            records = r.json().get('results', []) or []
+        except Exception:
+            tried.append(name + ':err')
+            continue
+        tried.append('%s:%d' % (name, len(records)))
+        if not records:
+            continue
+        records, _ = _filter_records_by_event(records, eid)
+        if not records:
+            continue
+        per = {}
+        for rec in records:
+            side = side_map.get(str(rec.get('outcome', '')).upper())
+            code = rec.get('bookmaker_code', '')
+            if not side or not code:
+                continue
+            ts = rec.get('updated_at', '') or ''
+            d = per.setdefault(code, {'sides': {}, 'ts': {}})
+            if side not in d['ts'] or ts >= d['ts'][side]:
+                d['sides'][side] = float(rec.get('decimal_odds', 0) or 0)
+                d['ts'][side] = ts
+        best = {}
+        for k in ('home', 'draw', 'away'):
+            vals = [d['sides'][k] for d in per.values() if d['sides'].get(k)]
+            best[k] = max(vals) if vals else 0
+        if _plausible_best(best):
+            return records, tried, name
+    return [], tried, ''
 
 
 def _record_event_id(rec):
