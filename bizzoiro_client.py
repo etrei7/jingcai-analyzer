@@ -360,7 +360,6 @@ def _load_enrich_events_disk():
     global _enrich_disk_loaded
     if _enrich_disk_loaded:
         return
-    _enrich_disk_loaded = True
     try:
         path = _enrich_events_path()
         if os.path.exists(path):
@@ -375,6 +374,10 @@ def _load_enrich_events_disk():
                 logger.info('[Bzzoiro] 富化赛事列表从磁盘恢复 %d 条', len(lst))
     except Exception as e:
         logger.warning('[Bzzoiro] 富化列表磁盘恢复失败: %s', e)
+    finally:
+        # 读完之后才置位：先置位会让并发的请求看到"已加载但列表为空"，
+        # 于是第一批请求照样退回"富化 0 场"。
+        _enrich_disk_loaded = True
 
 
 def _save_enrich_events_disk(lst):
