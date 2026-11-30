@@ -329,6 +329,7 @@ _ENRICH_TTL = 600  # 富化用赛事列表缓存 10 分钟（前端每 30s 轮�
 
 _enrich_refreshing = False
 _enrich_disk_loaded = False
+_enrich_disk_lock = threading.Lock()
 _ENRICH_DISK_TTL = 3 * 3600  # 磁盘缓存最多用 3 小时（跨 worker 冷启动用）
 
 
@@ -347,27 +348,32 @@ def _enrich_events_path():
 
 
 def _load_enrich_events_disk():
-    """从磁盘恢复富化赛事列表（只做一次），过期则不用。"""
+    """从磁盘恢复富化赛事列表（只做一次），过期则不用。
+
+    用锁串行化：启动预热线程与首个请求可能同时进来，若先置 loaded=True 再读文件，
+    后到者会看到"已加载但列表为空"，第一批请求就会退回"富化 0 场"。
+    """
     global _enrich_disk_loaded
-    if _enrich_disk_loaded:
-        return
-    _enrich_disk_loaded = True
-    try:
-        path = _enrich_events_path()
-        if not os.path.exists(path):
+    with _enrich_disk_lock:
+        if _enrich_disk_loaded:
             return
-        with open(path, 'r', encoding='utf-8') as fh:
-            data = json.load(fh)
-        lst = data.get('list') or []
-        ts = float(data.get('ts') or 0)
-        if lst and (time.time() - ts) < _ENRICH_DISK_TTL:
-            with _enrich_events_lock:
-                if not _enrich_events_cache['list']:
-                    _enrich_events_cache['list'] = lst
-                    _enrich_events_cache['ts'] = ts
-            logger.info('[Bzzoiro] 富化赛事列表从磁盘恢复 %d 条', len(lst))
-    except Exception as e:
-        logger.warning('[Bzzoiro] 富化列表磁盘恢复失败: %s', e)
+        try:
+            path = _enrich_events_path()
+            if os.path.exists(path):
+                with open(path, 'r', encoding='utf-8') as fh:
+                    data = json.load(fh)
+                lst = data.get('list') or []
+                ts = float(data.get('ts') or 0)
+                if lst and (time.time() - ts) < _ENRICH_DISK_TTL:
+                    with _enrich_events_lock:
+                        if not _enrich_events_cache['list']:
+                            _enrich_events_cache['list'] = lst
+                            _enrich_events_cache['ts'] = ts
+                    logger.info('[Bzzoiro] 富化赛事列表从磁盘恢复 %d 条', len(lst))
+        except Exception as e:
+            logger.warning('[Bzzoiro] 富化列表磁盘恢复失败: %s', e)
+        finally:
+            _enrich_disk_loaded = True
 
 
 def _save_enrich_events_disk(lst):
