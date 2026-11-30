@@ -126,6 +126,141 @@ def _pick_by_ev(p_map, o_map, min_kelly=0.01, max_odds=8.0, min_prob=0.10):
     return best, evs[best], evs, True
 
 
+def _ah_probs_from_lambdas(lam_h, lam_a, line, max_goals=8):
+    """由模型 λ 推让球盘三项概率（含走盘不单列，按 adj>0/=/<0 归类）。
+
+    与 _compute_handicap 的 Skellam 口径保持一致，但这里只需要概率本身，
+    用来把"方向"翻译成"买哪一注"。
+    """
+    ph = pdw = pa = 0.0
+    for hs in range(max_goals + 1):
+        for as_ in range(max_goals + 1):
+            p = _poisson_prob(hs, lam_h) * _poisson_prob(as_, lam_a)
+            adj = hs - as_ + float(line)
+            if adj > 0:
+                ph += p
+            elif adj == 0:
+                pdw += p
+            else:
+                pa += p
+    return ph, pdw, pa
+
+
+def _devig_triple(ow, od, ol):
+    """官方让球三项赔率 → 去水概率；缺失或异常返回 None。"""
+    try:
+        ow, od, ol = float(ow or 0), float(od or 0), float(ol or 0)
+    except (TypeError, ValueError):
+        return None
+    if min(ow, od, ol) <= 1.0:
+        return None
+    inv = [1.0 / ow, 1.0 / od, 1.0 / ol]
+    tot = sum(inv)
+    if tot <= 0:
+        return None
+    return [x / tot for x in inv]
+
+
+def _build_bet_hint(m, mc):
+    """把"看好哪一边"翻译成"具体买哪一注"（用户要的括号内容）。
+
+    规则（顺序即优先级）：
+    1. 只在"方向"这一边选：独赢 vs 让球（有官方 hhad 才考虑让球）；
+    2. 命中率优先，但要求 EV > 0：命中率 70% 但期望为负的注不叫"推荐"；
+    3. 都不为正时给出 EV 最高的一注并标 no_bet，让用户看到"这场没好注"，
+       而不是硬塞一个看着稳的低赔。
+    返回 dict 或 None（无模型 / 无赔率）。
+    """
+    if not mc:
+        return None
+    try:
+        lam_h = float(mc.get('lam_h') or 0)
+        lam_a = float(mc.get('lam_a') or 0)
+    except (TypeError, ValueError):
+        return None
+    if lam_h <= 0 or lam_a <= 0:
+        return None
+    p_model = mc.get('p_model') or []
+    p_market = mc.get('p_market') or None
+    if len(p_model) != 3:
+        return None
+    try:
+        w = float(mc.get('weight') if mc.get('weight') is not None else 0.2)
+    except (TypeError, ValueError):
+        w = 0.2
+    w = max(0.0, min(1.0, w))
+    fused = ([w * p_model[i] + (1 - w) * p_market[i] for i in range(3)]
+             if p_market and len(p_market) == 3 else list(p_model))
+
+    sides = [('胜', 0, m.get('win_odds'), '主胜'), ('平', 1, m.get('draw_odds'), '平局'),
+             ('负', 2, m.get('lose_odds'), '客胜')]
+    cands = []
+    for k, idx, o, label in sides:
+        try:
+            o = float(o or 0)
+        except (TypeError, ValueError):
+            o = 0.0
+        if o > 1.01:
+            cands.append({'market': '独赢', 'side': k, 'label': label, 'odds': round(o, 2),
+                          'prob': round(fused[idx], 4), 'ev': round(fused[idx] * o - 1.0, 4)})
+
+    # 让球：只有官方 hhad 赔率才是真盘，模型推算的"公平赔率"不可下注
+    line = m.get('official_hcp_line')
+    hcp_src = (m.get('hcp_pick') or {}).get('source') if isinstance(m.get('hcp_pick'), dict) else None
+    if line is not None and hcp_src == '官方盘口':
+        try:
+            line = float(line)
+        except (TypeError, ValueError):
+            line = 0.0
+        ah_model = _ah_probs_from_lambdas(lam_h, lam_a, line)
+        ah_market = _devig_triple(m.get('official_hcp_win'), m.get('official_hcp_draw'),
+                                  m.get('official_hcp_lose'))
+        if ah_market:
+            ah = [w * ah_model[i] + (1 - w) * ah_market[i] for i in range(3)]
+            for k, idx, o, label in (('让胜', 0, m.get('official_hcp_win'), '主队让球胜'),
+                                     ('让平', 1, m.get('official_hcp_draw'), '让球平'),
+                                     ('让负', 2, m.get('official_hcp_lose'), '客队让球胜')):
+                try:
+                    o = float(o or 0)
+                except (TypeError, ValueError):
+                    o = 0.0
+                if o > 1.01:
+                    cands.append({'market': '让球%+g' % line if line else '让球0', 'side': k,
+                                  'label': label, 'odds': round(o, 2),
+                                  'prob': round(ah[idx], 4), 'ev': round(ah[idx] * o - 1.0, 4)})
+
+    if not cands:
+        return None
+    # 方向：页面推荐的 predicted_option；没有就取融合概率最高的一边
+    po = m.get('predicted_option')
+    order = {'胜': ('胜', '让胜'), '平': ('平', '让平'), '负': ('负', '让负')}
+    want = order.get(po)
+    if not want:
+        _best_i = max(range(3), key=lambda i: fused[i])
+        want = (['胜', '平', '负'][_best_i], ['让胜', '让平', '让负'][_best_i])
+    mine = [c for c in cands if c['side'] in want] or cands
+    pos = [c for c in mine if c['ev'] > 0]
+    pick = max(pos, key=lambda c: c['prob']) if pos else max(mine, key=lambda c: c['ev'])
+    best_all = max(cands, key=lambda c: c['prob'])
+    alt = None
+    for c in sorted(mine, key=lambda c: c['prob'], reverse=True):
+        if c is not pick:
+            alt = c
+            break
+    hit_text = '%s %s @%s' % (pick['market'], pick['label'], pick['odds'])
+    return {
+        'text': hit_text,
+        'market': pick['market'], 'side': pick['side'], 'label': pick['label'],
+        'odds': pick['odds'], 'prob': pick['prob'], 'ev': pick['ev'],
+        'no_bet': pick['ev'] <= 0,
+        # 这场"理论上最高能拿到的命中率"：用来回答"能不能做到 70%"
+        'reach': round(best_all['prob'], 4),
+        'reach_text': '%s %s @%s' % (best_all['market'], best_all['label'], best_all['odds']),
+        'alt': ({'text': '%s %s @%s' % (alt['market'], alt['label'], alt['odds']),
+                 'prob': alt['prob'], 'ev': alt['ev']} if alt else None),
+    }
+
+
 def _value_analysis(win_odds, draw_odds, lose_odds, lam_h, lam_a):
     """价值盘分析：模型概率(Dixon-Coles) vs 市场隐含概率(去水)，并给出凯利仓位。
     返回 dict，供前端展示"哪一项存在价值偏差"。
@@ -1335,6 +1470,13 @@ def analyze_single_match(match, standings=None, prediction=None):
         # 没有合格选项（赔率、概率、凯利分数三关都过不了）时不推荐，只展示
         'no_bet': bool(_model_no_bet),
     }
+    # 把"方向"翻译成"具体怎么买"：独赢 vs 让球，命中率优先但必须 EV>0
+    try:
+        _hint_m = dict(match)
+        _hint_m['predicted_option'] = predicted_option
+        result['bet_hint'] = _build_bet_hint(_hint_m, _mc)
+    except Exception:
+        result['bet_hint'] = None
     result['goal_distribution'] = goal_dist
     result['over25_prob'] = over25_prob
     result['injury_impact'] = injury_impact
