@@ -55,12 +55,20 @@ def _refresh_intl_async(matches):
                 with _lock:
                     cached = _cache.get('data')
                     if cached and cached.get('payload'):
+                        try:
+                            from analysis import recompute_sharp_after_intl
+                        except Exception:
+                            recompute_sharp_after_intl = None
                         for m in cached['payload'].get('matches', []):
                             eid = match_event_id(m)
                             if eid in res:
                                 m['intl_odds'] = res[eid]
                                 if res[eid].get('movement'):
                                     m['odds_movement'] = res[eid]['movement']
+                                # 国际盘是后补的，锐盘价值必须跟着重算，
+                                # 否则页面有国际盘、价值面板却说「没有基准」。
+                                if recompute_sharp_after_intl:
+                                    recompute_sharp_after_intl(m, res[eid])
                 logger.info('[cache] 国际赔率后台更新 %d 场', len(res))
         except Exception as e:
             logger.warning('[cache] 国际赔率后台失败: %s', e)
