@@ -814,12 +814,21 @@ def fetch_intl_odds_for_matches(matches, max_matches=6):
     """拉取国际博彩公司 1x2 赔率，用于与竞彩官方赔率对比（找价值）。
     Source: Bzzoiro Odds API。仅对 Bzzoiro 来源场次（raw_event_id 为事件ID）有效；
     返回 {event_id: {'bookmakers': [...], 'best': {...}, 'count': N}}。
-    注意：API 单次硬上限 50 条，故每场只取一次并聚合「每公司每结果的最新报价」。"""
+    注意：API 单次硬上限 50 条，故每场只取一次并聚合「每公司每结果的最新报价」。
+
+    2026-11-30 修复：上游 `/odds/?match=<id>` 的过滤并不总是生效——实测多场拿到
+    同一批报价（连 previous_decimal_odds 都相同）。因此这里加两层护栏：
+      ① 若记录自带场次标识（match / match_id / event / fixture 等），按事件ID严格过滤；
+      ② 同一批调用里若两个不同事件拿到完全相同的报价指纹，判为串场，丢弃并记录。
+    宁可没有国际盘（走 fallback），也不要把别场的赔率当成这场的。
+    """
     if not API_KEY:
         return {}
     _SIDE = {'HOME': 'home', 'DRAW': 'draw', 'AWAY': 'away'}
     intl = {}
     done = 0
+    seen_sig = {}
+    dup_dropped = 0
     for m in matches:
         if done >= max_matches:
             break
@@ -835,6 +844,12 @@ def fetch_intl_odds_for_matches(matches, max_matches=6):
             continue
         done += 1
         if not records:
+            continue
+
+        # ① 记录自带事件标识时严格过滤（字段名各版本不同，逐个试）
+        records, filter_field = _filter_records_by_event(records, eid)
+        if not records:
+            logger.info('[Bzzoiro] 事件 %s 的国际赔率记录全部属于其他场次，已丢弃', eid)
             continue
 
         per = {}
@@ -869,6 +884,15 @@ def fetch_intl_odds_for_matches(matches, max_matches=6):
         if not bookmakers:
             continue
 
+        # ② 串场指纹：不同事件拿到完全相同的报价，只可能是上游没按场次过滤
+        sig = _odds_signature(bookmakers)
+        if sig in seen_sig and seen_sig[sig] != eid:
+            dup_dropped += 1
+            logger.warning('[Bzzoiro] 事件 %s 与 %s 的国际赔率完全相同，判定为串场数据，已丢弃',
+                           eid, seen_sig[sig])
+            continue
+        seen_sig[sig] = eid
+
         def _best(k):
             vals = [b[k]['odds'] for b in bookmakers if b.get(k, {}).get('odds')]
             return max(vals) if vals else 0
@@ -894,11 +918,51 @@ def fetch_intl_odds_for_matches(matches, max_matches=6):
             'bookmakers': bookmakers,
             'best': {'home': _best('home'), 'draw': _best('draw'), 'away': _best('away')},
             'movement': {'trend': trend, 'pressure_side': pressure_side},
-            'count': len(bookmakers)
+            'count': len(bookmakers),
+            'meta': {'raw': len(records), 'filter': filter_field, 'verified': bool(filter_field)}
         }
 
-    logger.info(f'[Bzzoiro] {len(intl)} 场国际赔率对比')
+    logger.info(f'[Bzzoiro] {len(intl)} 场国际赔率对比（丢弃串场 {dup_dropped} 场）')
     return intl
+
+
+# 记录里可能带的事件标识字段（不同上游版本命名不一）
+_EVENT_ID_KEYS = ('match', 'match_id', 'matchId', 'event', 'event_id', 'eventId',
+                  'fixture', 'fixture_id', 'fixtureId')
+
+
+def _record_event_id(rec):
+    for k in _EVENT_ID_KEYS:
+        if k not in rec:
+            continue
+        v = rec.get(k)
+        if isinstance(v, dict):
+            v = v.get('id')
+        if v is None:
+            continue
+        s = str(v).strip()
+        if s:
+            return s
+    return ''
+
+
+def _filter_records_by_event(records, eid):
+    """按记录自带的事件标识过滤；记录完全不带标识时原样返回并标 filter=''。"""
+    ids = [_record_event_id(r) for r in records]
+    if not any(ids):
+        return records, ''
+    kept = [r for r, rid in zip(records, ids) if rid == eid]
+    return kept, 'match'
+
+
+def _odds_signature(bookmakers):
+    parts = []
+    for b in sorted(bookmakers, key=lambda x: str(x.get('code', ''))):
+        for side in ('home', 'draw', 'away'):
+            o = (b.get(side) or {}).get('odds')
+            if o:
+                parts.append(f'{b.get("code")}|{side}|{round(float(o), 3)}')
+    return ';'.join(parts)
 
 
 # ===== 赔率变动懒加载（/api/odds-movement 使用） =====
