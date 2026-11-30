@@ -92,6 +92,8 @@ def api_probe(max_age=600):
     """
     import time as _t
     now = _t.time()
+    _PROBE['base_url'] = BASE_URL
+    _PROBE['key_len'] = len(API_KEY or '')
     if _PROBE['ts'] and now - _PROBE['ts'] < max_age:
         return dict(_PROBE)
     _PROBE['key'] = bool(API_KEY)
