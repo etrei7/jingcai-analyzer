@@ -647,14 +647,17 @@ def analyze_data():
             _plain = [_copy.deepcopy(m) for m in matches]
             _t0 = _time.time()
 
+            # 第 1 步：队名匹配富化（只读内存缓存，快；放同步执行，
+            # 否则会被后面慢的 h2h 请求拖到超时，导致"富化 0 场"）。
+            try:
+                import bizzoiro_client as _bz
+                _enr_meta['cache_len'] = len(_bz._enrich_events_cache.get('list') or [])
+                _plain, _n = _bz.enrich_jingcai_matches(_plain)
+                _enr_meta['matched'] = _n
+            except Exception as _e:
+                _enr_meta['err'] = str(_e)[:120]
+
             def _enrich_all(_ms):
-                try:
-                    import bizzoiro_client as _bz
-                    _enr_meta['cache_len'] = len(_bz._enrich_events_cache.get('list') or [])
-                    _ms, _n = _bz.enrich_jingcai_matches(_ms)
-                    _enr_meta['matched'] = _n
-                except Exception as _e:
-                    _enr_meta['err'] = str(_e)[:120]
                 try:
                     from bizzoiro_client import fetch_h2h_and_form
                     fetch_h2h_and_form(_ms)
@@ -670,7 +673,7 @@ def analyze_data():
                     _enr_meta['timed_out'] = False
                 except Exception:
                     _enr_meta['timed_out'] = True
-                    logging.warning('[analyze] 富化超过 %.0fs，先返回未富化结果', _enrich_budget)
+                    logging.warning('[analyze] h2h 富化超过 %.0fs，先返回已有富化结果', _enrich_budget)
                     matches = _plain
             finally:
                 _enr_meta['sec'] = round(_time.time() - _t0, 1)
@@ -1243,6 +1246,29 @@ def backtest_run():
     except Exception as e:
         logging.warning('[API] backtest/run: %s', e)
         return jsonify({'success': False, 'error': str(e)}), 500
+
+
+def _warm_enrich_events():
+    """启动时从磁盘恢复富化赛事列表并后台刷新。
+
+    PA 免费版 worker 会被回收，进程内缓存一冷，"富化 0 场"就周期性出现；
+    在启动线程里先恢复，第一批请求就能带上伤停/天气/裁判。
+    """
+    try:
+        import bizzoiro_client as _bz
+        with app.app_context():
+            _bz._load_enrich_events_disk()
+            _bz._refresh_enrich_events_async(40)
+        logging.info('[warmup] 富化赛事列表已恢复')
+    except Exception as e:
+        logging.warning('[warmup] 富化列表恢复失败: %s', e)
+
+
+try:
+    import threading as _threading
+    _threading.Thread(target=_warm_enrich_events, daemon=True, name='warm-enrich').start()
+except Exception:
+    pass
 
 
 if __name__ == '__main__':
