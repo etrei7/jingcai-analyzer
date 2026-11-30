@@ -697,6 +697,7 @@ img,svg,table{max-width:100%}
 .pb-basis{opacity:.85;font-weight:600;margin-left:3px}
 .pb-buy{display:inline-block;margin-left:5px;padding:1px 6px;border-radius:999px;background:rgba(16,185,129,.16);color:#047857;font-weight:600;font-size:.72rem;white-space:nowrap}
 .pb-nobuy{background:rgba(148,163,184,.20);color:#475569}
+.pb-hit{display:inline-block;margin-left:5px;padding:1px 6px;border-radius:999px;background:rgba(37,99,235,.12);color:#1d4ed8;font-weight:600;font-size:.72rem;white-space:nowrap}
 .num-sub{font-size:0.62rem;font-weight:600;color:var(--text-muted);margin-left:2px;white-space:nowrap}
 .hr-meta{font-size:0.62rem;color:var(--text-muted);white-space:normal;overflow-wrap:anywhere}
 .link-btn{display:inline-flex;align-items:center;min-height:26px;padding:0 8px;margin-left:4px;font-size:0.7rem;font-weight:700;color:var(--primary);background:var(--primary-soft);border:1px solid var(--primary);border-radius:6px;cursor:pointer;touch-action:manipulation}
@@ -1430,8 +1431,25 @@ function renderPredictionBadge(m) {
   return '<span class="pred-badge" style="background:' + bgColor + '" title="' + esc(title) + '">'
     + (lv ? '信心等级 ' + esc(lv) + ' · ' : '') + '倾向 ' + esc(best)
     + betHintInline(m)
+    + hitPicksInline(m)
     + (k && mp[k] != null ? ' <span class="pb-basis">模型 ' + mp[k] + '%</span>' : '')
     + '</span>';
+}
+
+// 命中优先的三个候选（胜平负 / 让球 / 半全场），只显示前两条，避免徽章过宽
+function hitPicksInline(m) {
+  var list = m && m.hit_picks;
+  if (!list || !list.length) return '';
+  var names = { '1X2': '胜平负', 'AH': '让球', 'HTFT': '半全场' };
+  var parts = [], tips = [];
+  for (var i = 0; i < list.length && i < 2; i++) {
+    var p = list[i];
+    var nm = names[p.market] || p.market;
+    parts.push(nm + ' ' + p.label + ' ' + Math.round((p.prob || 0) * 100) + '%');
+    tips.push(nm + ' ' + p.label + ' @' + p.odds + ' 命中 ' + Math.round((p.prob || 0) * 100) + '% 期望 '
+      + ((p.ev || 0) * 100).toFixed(1) + '%' + (p.hit_note ? '（' + p.hit_note + '）' : ''));
+  }
+  return ' <span class="pb-hit" title="' + esc(tips.join('\n')) + '">命中：' + esc(parts.join(' · ')) + '</span>';
 }
 
 // 胜负方向后面的括弧：根据盘口告诉用户"具体怎么买"
@@ -2703,10 +2721,11 @@ function renderHitBoard(rows){
   var html = rows.map(function(r){
     var neg = (r.ev != null && r.ev < 0);
     var evTxt = (r.ev_pct != null) ? ((r.ev_pct > 0 ? '+' : '') + r.ev_pct + '%') : '—';
+    var mkName = { '1X2': '胜平负', 'AH': '让球', 'HTFT': '半全场' }[r.market] || '';
     return '<div class="hb-row' + (neg ? ' hb-neg' : '') + '">'
       + '<span class="hb-num">' + esc(r.match_id || '') + '</span>'
       + '<span class="hb-teams">' + esc(r.home_team || '') + ' vs ' + esc(r.away_team || '') + '</span>'
-      + '<span class="hb-buy">' + esc(r.text || '') + '</span>'
+      + '<span class="hb-buy">' + (mkName ? '<b>' + esc(mkName) + '</b> ' : '') + esc(r.label || r.text || '') + '</span>'
       + '<span class="hb-prob">命中 ' + (r.prob_pct != null ? r.prob_pct + '%' : '—') + '</span>'
       + '<span class="hb-ev">期望 ' + esc(evTxt) + '</span>'
       + '</div>';
