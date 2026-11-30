@@ -140,6 +140,61 @@ finally:
     bz.requests = orig3
 check('不采用别场数据', out3 == {}, str(out3))
 
+print('[7] 合理性护栏（真实故障样本）')
+# 线上实测：拿到的「别场」报价是 主 5.07 / 平 4.13 / 客 3.00，隐含概率和 0.772，
+# 正常市场不可能低于 0.90。这类数据必须丢掉，否则 sharp_value 全错。
+bogus = [rec(None, code='bet365', side='HOME', odds=5.07),
+         rec(None, code='bet365', side='DRAW', odds=4.13),
+         rec(None, code='bet365', side='AWAY', odds=3.0)]
+fake4, orig4 = with_fake({'210182': bogus})
+try:
+    out4 = bz.fetch_intl_odds_for_matches([{'bz_event_id': '210182'}], max_matches=5)
+finally:
+    bz.requests = orig4
+check('隐含和异常的数据被丢弃', out4 == {}, str(out4))
+
+# 无事件标识、但价格合理 → 保留，并标记 verified=False（不能宣称已核对）
+noid = [rec(None, code='bet365', side='HOME', odds=2.05),
+        rec(None, code='bet365', side='DRAW', odds=3.3),
+        rec(None, code='bet365', side='AWAY', odds=4.5)]
+fake5, orig5 = with_fake({'210182': noid})
+try:
+    out5 = bz.fetch_intl_odds_for_matches([{'bz_event_id': '210182'}], max_matches=5)
+finally:
+    bz.requests = orig5
+check('无标识但合理的数据保留', '210182' in out5, str(list(out5)))
+check('无标识时 verified=False', out5.get('210182', {}).get('meta', {}).get('verified') is False)
+check('记录隐含和', abs(out5.get('210182', {}).get('meta', {}).get('implied_sum', 0) - 1.013) < 0.01,
+      str(out5.get('210182', {}).get('meta')))
+
+print('[8] 参数名回退')
+class ParamAware:
+    """只有 event 这个参数名才返回记录，模拟「参数名不对就拿不到」的上游。"""
+
+    def __init__(self, table):
+        self.table = table
+        self.seen = []
+
+    def get(self, url, headers=None, params=None, timeout=None):
+        name = [k for k in (params or {}) if k not in ('market', 'limit')]
+        key = name[0] if name else ''
+        self.seen.append(key)
+        return FakeResp(self.table.get(key, []))
+
+
+table = {'event': book(210182, 2.0, 3.3, 4.0)}
+fake6 = ParamAware(table)
+orig6 = bz.requests
+bz.requests = fake6
+try:
+    out6 = bz.fetch_intl_odds_for_matches([{'bz_event_id': '210182'}], max_matches=5)
+finally:
+    bz.requests = orig6
+check('换了参数名仍能取到', '210182' in out6, str(list(out6)))
+check('记录生效的参数名', out6.get('210182', {}).get('meta', {}).get('param') == 'event',
+      str(out6.get('210182', {}).get('meta')))
+check('尝试顺序可见', fake6.seen[:2] == ['match', 'event'], str(fake6.seen[:3]))
+
 print()
 if FAIL:
     print('RESULT: FAIL (%d) -> %s' % (len(FAIL), ', '.join(FAIL)))
