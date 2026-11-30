@@ -1001,6 +1001,14 @@ def probe_odds_endpoints(eid, max_age=900):
                     if 'odds' in j:
                         keys = keys + ['[odds type=%s len=%s]' % (type(j['odds']).__name__,
                                                                   len(j['odds']) if hasattr(j['odds'], '__len__') else '?')]
+                    okeys = [k for k in j.keys() if str(k).startswith('odds')]
+                    if okeys:
+                        fmt = out.setdefault('_odds_fields', {})
+                        for ok in okeys:
+                            try:
+                                fmt[ok] = j.get(ok)
+                            except Exception:
+                                pass
                 elif isinstance(j, list):
                     is_list = True
                     n = len(j)
