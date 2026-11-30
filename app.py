@@ -574,10 +574,9 @@ def analyze_data():
     try:
         return _analyze_data_impl()
     except Exception:
-        import traceback as _tb
         logging.exception('[analyze] 崩溃')
         return jsonify({'success': False,
-                        'error': _tb.format_exc()[-1200:]}), 500
+                        'error': '分析服务内部错误，请稍后重试（已记录日志）'}), 500
 
 
 def _analyze_data_impl():
