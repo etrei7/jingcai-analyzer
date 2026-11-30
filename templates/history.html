@@ -358,7 +358,29 @@ function renderPlayReview(review){
       'p&lt;0.10 才认为偏离盈亏线不是运气；「按赔率应约 X 胜」是结算可信度自检——实际胜场远低于它时，先查结算与数据匹配，而不是怪模型。'+
       (review.period && review.period!=='all' ? '统计区间：'+esc(review.period) : '')+'</div>' +
     (auditNote ? '<div class="pr-method" style="padding-top:0">'+auditNote+'</div>' : '') +
-    '<div class="pr-grid">'+cards+'</div>';
+    '<div class="pr-grid">'+cards+'</div>' +
+    renderProbBands(review.prob_bands);
+}
+// 按"模型概率"分档：把"能不能做到 70% 命中"摊开看，而不是只给一个总数
+function renderProbBands(bands){
+  if(!bands || !bands.length) return '';
+  var rows = bands.map(function(b){
+    var hit = (b.hit_rate!=null) ? b.hit_rate.toFixed(1)+'%' : '—';
+    var ci = (b.hit_ci && b.hit_ci.length===2) ? ' <span style="color:var(--text-muted)">['+b.hit_ci[0]+','+b.hit_ci[1]+']</span>' : '';
+    var edge = (b.edge_pp!=null) ? ((b.edge_pp>0?'+':'')+b.edge_pp.toFixed(1)+'pp') : '—';
+    var color = (b.edge_pp!=null && b.edge_pp>0) ? 'var(--high)' : 'var(--low)';
+    return '<tr><td>'+esc(b.band)+'</td><td>'+b.n+'</td><td>'+hit+ci+'</td>' +
+      '<td>'+(b.required_rate!=null?b.required_rate.toFixed(1)+'%':'—')+'</td>' +
+      '<td style="color:'+color+'">'+edge+'</td>' +
+      '<td>'+(b.roi!=null?b.roi.toFixed(1)+'%':'—')+'</td>' +
+      '<td>'+(b.avg_odds!=null?b.avg_odds.toFixed(2):'—')+'</td></tr>';
+  }).join('');
+  return '<div class="pr-headline" style="margin-top:14px">按模型概率分档（1X2，排除估算）' +
+    '<span style="font-weight:600;color:var(--text-muted);font-size:0.62rem">能不能把命中率做到 70%，看最高档这一行</span></div>' +
+    '<div class="pr-method">读法：命中率要高于同档「盈亏线」（=平均 1/赔率）才有意义。' +
+      '高概率档的赔率天然低，70% 命中率对应的公平赔率约 1.43；若最高档命中率仍在盈亏线以下，说明"提高胜率"要靠筛更严（少推），而不是靠换说法。</div>' +
+    '<div style="overflow-x:auto"><table class="m-table"><thead><tr><th>概率档</th><th>样本</th><th>命中率</th><th>盈亏线</th><th>Edge</th><th>ROI</th><th>均价</th></tr></thead><tbody>' +
+    rows + '</tbody></table></div>';
 }
 function renderBacktestPanel(s, review){
   var c = document.getElementById('backtestContainer');
