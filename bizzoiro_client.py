@@ -385,6 +385,14 @@ def _save_enrich_events_disk(lst):
         logger.warning('[Bzzoiro] 富化列表落盘失败: %s', e)
 
 
+# 进程启动（模块导入）时就把磁盘缓存装进内存：PA 免费版 worker 随时会被回收，
+# 只在请求里懒加载会让每个新 worker 的第一批请求都"富化 0 场"。
+try:
+    _load_enrich_events_disk()
+except Exception:
+    pass
+
+
 def enrich_state():
     """富化缓存状态（排查"富化 0 场"用）：内存条数、磁盘文件与条数、是否已尝试恢复。"""
     st = {'mem_len': len(_enrich_events_cache['list']),
