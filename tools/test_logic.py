@@ -181,6 +181,48 @@ def main():
     check('缺赔率的选项不参选', opt3 == '平', (opt3, edge3))
     check('缺赔率记为 -9', evs3['胜'] == -9.0 and evs3['负'] == -9.0, evs3)
 
+    print('[10] 下注建议：把「方向」翻译成「具体买哪一注」')
+    # 融合概率 = 0.2*模型 + 0.8*市场 → [0.588, 0.256, 0.156]
+    mc = {'lam_h': 1.9, 'lam_a': 0.9, 'p_model': [0.62, 0.24, 0.14],
+          'p_market': [0.58, 0.26, 0.16], 'weight': 0.2, 'version': 'test'}
+    m_win = {'predicted_option': '胜', 'win_odds': 1.75, 'draw_odds': 4.2, 'lose_odds': 6.5}
+    h = an._build_bet_hint(m_win, mc)
+    check('正期望时给独赢', h and h['market'] == '独赢' and h['no_bet'] is False, h and h['text'])
+    check('EV 与概率一致', h and abs(h['ev'] - (0.588 * 1.75 - 1)) < 1e-3, h and h['ev'])
+    check('文本含赔率', h and '@' in h['text'], h and h['text'])
+    check('reach ≥ 选中项概率', h and h['reach'] >= h['prob'] - 1e-9, h and (h['reach'], h['prob']))
+    # 低赔但不值：1.42 的融合概率 0.588 → EV −16.5%，必须明确不建议
+    m_low = {'predicted_option': '胜', 'win_odds': 1.42, 'draw_odds': 4.2, 'lose_odds': 6.5}
+    h2 = an._build_bet_hint(m_low, mc)
+    check('低赔但负期望 → no_bet', h2 and h2['no_bet'] is True, h2 and h2['ev'])
+    # 有官方让球盘时会在独赢/让球之间挑；但只有官方盘口才算真盘
+    m_ah = dict(m_win, official_hcp_line=-1, official_hcp_win=2.9,
+                official_hcp_draw=3.3, official_hcp_lose=2.15,
+                hcp_pick={'source': '官方盘口'})
+    h3 = an._build_bet_hint(m_ah, mc)
+    check('官方让球参与比选', h3 and (h3['market'].startswith('让球') or h3['market'] == '独赢'), h3 and h3['text'])
+    check('让球方向与推荐一致', h3 and h3['side'] in ('胜', '让胜'), h3 and h3['side'])
+    # 模型推算的让球（非官方）不得作为可下注选项
+    m_fake = dict(m_win, official_hcp_line=-1, official_hcp_win=2.9,
+                  official_hcp_draw=3.3, official_hcp_lose=2.15,
+                  hcp_pick={'source': '模型估算'})
+    h4 = an._build_bet_hint(m_fake, mc)
+    check('非官方让球不参与', h4 and h4['market'] == '独赢', h4 and h4['market'])
+    # 无模型 → 不编造建议
+    check('无模型返回 None', an._build_bet_hint(m_win, None) is None)
+    # 赔率缺失 → None
+    check('无赔率返回 None',
+          an._build_bet_hint({'predicted_option': '胜'}, mc) is None)
+    # 方向为「负」时只在客胜/让负之间选
+    m_away = {'predicted_option': '负', 'win_odds': 4.2, 'draw_odds': 3.4, 'lose_odds': 2.5}
+    h5 = an._build_bet_hint(m_away, mc)
+    check('方向为负时选客胜侧', h5 and h5['side'] in ('负', '让负'), h5 and h5['text'])
+    # 让球概率必须与泊松矩阵一致：让 0 球时让胜概率≈主胜概率
+    ph0, pd0, pa0 = an._ah_probs_from_lambdas(1.6, 1.1, 0.0)
+    check('让 0 球时三项归一', abs(ph0 + pd0 + pa0 - 1.0) < 2e-2, (ph0, pd0, pa0))
+    ph1, _, pa1 = an._ah_probs_from_lambdas(1.6, 1.1, -1.0)
+    check('主让一球后让胜概率下降', ph1 < ph0 and pa1 > pa0, (ph1, ph0, pa1, pa0))
+
     print('RESULT:', 'FAIL' if FAIL else 'ALL OK')
     return 1 if FAIL else 0
 
