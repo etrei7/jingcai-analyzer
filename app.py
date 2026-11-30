@@ -647,17 +647,14 @@ def analyze_data():
             _plain = [_copy.deepcopy(m) for m in matches]
             _t0 = _time.time()
 
-            # 第 1 步：队名匹配富化（只读内存缓存，快；放同步执行，
-            # 否则会被后面慢的 h2h 请求拖到超时，导致"富化 0 场"）。
-            try:
-                import bizzoiro_client as _bz
-                _enr_meta['cache_len'] = len(_bz._enrich_events_cache.get('list') or [])
-                _plain, _n = _bz.enrich_jingcai_matches(_plain)
-                _enr_meta['matched'] = _n
-            except Exception as _e:
-                _enr_meta['err'] = str(_e)[:120]
-
             def _enrich_all(_ms):
+                try:
+                    import bizzoiro_client as _bz
+                    _enr_meta['cache_len'] = len(_bz._enrich_events_cache.get('list') or [])
+                    _ms, _n = _bz.enrich_jingcai_matches(_ms)
+                    _enr_meta['matched'] = _n
+                except Exception as _e:
+                    _enr_meta['err'] = str(_e)[:120]
                 try:
                     from bizzoiro_client import fetch_h2h_and_form
                     fetch_h2h_and_form(_ms)
@@ -673,7 +670,8 @@ def analyze_data():
                     _enr_meta['timed_out'] = False
                 except Exception:
                     _enr_meta['timed_out'] = True
-                    logging.warning('[analyze] h2h 富化超过 %.0fs，先返回已有富化结果', _enrich_budget)
+                    logging.warning('[analyze] 富化超过 %.0fs，先返回已完成的富化结果', _enrich_budget)
+                    # _plain 是被就地刷新的：超时也保留已匹配到的伤停/天气/裁判
                     matches = _plain
             finally:
                 _enr_meta['sec'] = round(_time.time() - _t0, 1)
