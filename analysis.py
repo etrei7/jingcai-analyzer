@@ -126,32 +126,39 @@ def _pick_by_ev(p_map, o_map, min_kelly=0.01, max_odds=8.0, min_prob=0.10):
     return best, evs[best], evs, True
 
 
-def hit_board(matches, min_prob=0.65, limit=5):
+def hit_board(matches, min_prob=0.55, limit=8):
     """高命中候选榜：只按"命中概率"排序，回答"想提胜率该买哪几场"。
 
+    优先用每场的 hit_picks（胜平负/让球/半全场各一条），没有再退回 bet_hint。
     与 edge_board 的分工：那个找"期望最高的边"（命中率通常 20–30%），
     这个找"命中率最高的注"（赔率低、期望可能为负）。两者并列展示，
     用户才知道自己是在追胜率还是在追期望。
     """
     rows = []
     for m in matches or []:
-        h = m.get('bet_hint') or {}
-        if not h.get('text'):
-            continue
-        try:
-            p = float(h.get('prob') or 0)
-            o = float(h.get('odds') or 0)
-            ev = float(h.get('ev') or 0)
-        except (TypeError, ValueError):
-            continue
-        if p < min_prob or o <= 1.01:
-            continue
-        rows.append({'match_id': m.get('match_id'),
-                     'home_team': m.get('home_team'), 'away_team': m.get('away_team'),
-                     'text': h['text'], 'odds': round(o, 2),
-                     'prob': round(p, 4), 'prob_pct': round(p * 100, 1),
-                     'ev': round(ev, 4), 'ev_pct': round(ev * 100, 1),
-                     'no_bet': bool(h.get('no_bet'))})
+        picks = m.get('hit_picks')
+        if not isinstance(picks, list) or not picks:
+            h = m.get('bet_hint') or {}
+            picks = [{'market': '1X2', 'label': h.get('label') or '', 'odds': h.get('odds'),
+                      'prob': h.get('prob'), 'ev': h.get('ev'), 'text': h.get('text')}] if h.get('text') else []
+        for c in picks:
+            try:
+                p = float(c.get('prob') or 0)
+                o = float(c.get('odds') or 0)
+                ev = float(c.get('ev') or 0)
+            except (TypeError, ValueError):
+                continue
+            if p < min_prob or o <= 1.01:
+                continue
+            mk = c.get('market') or '1X2'
+            text = c.get('text') or ('%s %s @%s' % (mk, c.get('label'), o))
+            rows.append({'match_id': m.get('match_id'), 'market': mk,
+                         'home_team': m.get('home_team'), 'away_team': m.get('away_team'),
+                         'text': text, 'label': c.get('label'),
+                         'odds': round(o, 2),
+                         'prob': round(p, 4), 'prob_pct': round(p * 100, 1),
+                         'ev': round(ev, 4), 'ev_pct': round(ev * 100, 1),
+                         'no_bet': ev < 0})
     rows.sort(key=lambda r: (-r['prob'], -r['ev']))
     return rows[:limit]
 
@@ -289,6 +296,181 @@ def _build_bet_hint(m, mc):
         'alt': ({'text': '%s %s @%s' % (alt['market'], alt['label'], alt['odds']),
                  'prob': alt['prob'], 'ev': alt['ev']} if alt else None),
     }
+
+
+# ===== 命中优先（HIT_MODE）=====
+# 目标：胜平负 / 让球 / 半全场这三个玩法的"推荐"先把命中率做上去。
+# 做法：按融合概率取每一注的最大概率，只在概率过线、赔率不过分时才展示；
+#       期望为负的会明确标注"命中优先 · 期望为负"，不假装是价值票。
+HIT_ENABLED = str(os.environ.get('HIT_MODE', '1')).lower() not in ('0', 'false', 'no', 'off')
+HIT_FLOOR = {'1X2': 0.55, 'AH': 0.55, 'HTFT': 0.28}
+HIT_MAX_ODDS = {'1X2': 6.0, 'AH': 3.2, 'HTFT': 9.0}
+# 命中优先模式下允许负期望，但要有底线：低于阈值的就不是"买贵了"，是"白送钱"。
+# 半全场九选一、竞彩抽水 13.9%，结构上就注定在 -25% 附近，所以单独放宽。
+HIT_EV_TOLERANCE = {'1X2': -0.20, 'AH': -0.20, 'HTFT': -0.50}
+# 模型与市场对同一选项的概率差超过这个阈值，视为数据/模型异常：
+# 此时只信市场，且该选项不进高命中榜（避免"模型算出 72%、市场只给 42%"这种假命中）
+_HIT_ANOMALY_PP = 0.15
+
+
+def _fnum(v, default=0.0):
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return default
+
+
+def _htft_prob_map(lam_h, lam_a, max_goals=5):
+    """半全场 9 种组合的概率（上半场 45%、下半场 55%，两段独立泊松）。"""
+    try:
+        lam_h, lam_a = float(lam_h or 0), float(lam_a or 0)
+    except (TypeError, ValueError):
+        return {}
+    if lam_h <= 0 or lam_a <= 0:
+        return {}
+    lh1, la1 = lam_h * 0.45, lam_a * 0.45
+    lh2, la2 = lam_h * 0.55, lam_a * 0.55
+    g1 = [[_poisson_prob(i, lh1) * _poisson_prob(j, la1) for j in range(max_goals)]
+          for i in range(max_goals)]
+    g2 = [[_poisson_prob(i, lh2) * _poisson_prob(j, la2) for j in range(max_goals)]
+          for i in range(max_goals)]
+    probs = {}
+    for h1 in range(max_goals):
+        for a1 in range(max_goals):
+            p1 = g1[h1][a1]
+            if p1 < 1e-7:
+                continue
+            r1 = 'H' if h1 > a1 else ('A' if h1 < a1 else 'D')
+            for h2 in range(max_goals):
+                for a2 in range(max_goals):
+                    p2 = g2[h2][a2]
+                    if p2 < 1e-7:
+                        continue
+                    H, A = h1 + h2, a1 + a2
+                    r2 = 'H' if H > A else ('A' if H < A else 'D')
+                    k = r1 + r2
+                    probs[k] = probs.get(k, 0.0) + p1 * p2
+    tot = sum(probs.values())
+    if tot <= 0:
+        return {}
+    return {k: v / tot for k, v in probs.items()}
+
+
+def _hit_candidates(m, mc):
+    """按"最大命中率"列出三项候选：胜平负 / 让球 / 半全场。
+
+    返回 [{market, label, odds, prob, prob_model, source, ev}]，不做门槛过滤
+    （过滤在 build_hit_picks 里做）。
+
+    命中率的现实上限由**市场定价**决定：庄家把某一边压到 1.36，说明真实概率
+    就在 60% 附近。所以这里取 `prob = max(融合概率, 去水后的市场概率)`——
+    模型只在它比市场更极端时才有额外贡献，避免"模型把强队概率稀释掉、
+    高命中榜永远空着"。`source` 标明这个数字来自哪一边。
+    """
+    out = []
+    if not isinstance(mc, dict):
+        return out
+    w = _fnum(mc.get('weight'), 0.2)
+    w = min(0.5, max(0.0, w))
+    try:
+        p1 = float(mc.get('p_home') or 0)
+        px = float(mc.get('p_draw') or 0)
+        p2 = float(mc.get('p_away') or 0)
+    except (TypeError, ValueError):
+        p1 = px = p2 = 0.0
+    mkt1 = _devig_triple(m.get('win_odds'), m.get('draw_odds'), m.get('lose_odds'))
+    for i, (label, key, p) in enumerate((('胜', 'win_odds', p1), ('平', 'draw_odds', px), ('负', 'lose_odds', p2))):
+        o = _fnum(m.get(key))
+        if o <= 1.01 or p <= 0:
+            continue
+        pm = mkt1[i] if mkt1 else 0.0
+        anom = pm > 0 and abs(p - pm) > _HIT_ANOMALY_PP
+        prob = pm if anom else max(p, pm)
+        out.append({'market': '1X2', 'label': label, 'odds': round(o, 2),
+                    'prob': round(prob, 4), 'prob_model': round(p, 4),
+                    'source': '市场' if pm >= p else '模型', 'anomaly': bool(anom),
+                    'ev': round(prob * o - 1.0, 4)})
+
+    line = m.get('official_hcp_line')
+    if line is not None:
+        lam_h, lam_a = _fnum(mc.get('lam_h')), _fnum(mc.get('lam_a'))
+        if lam_h > 0 and lam_a > 0:
+            ah_model = _ah_probs_from_lambdas(lam_h, lam_a, line)
+            ah_mkt = _devig_triple(m.get('official_hcp_win'), m.get('official_hcp_draw'),
+                                   m.get('official_hcp_lose'))
+            if ah_mkt:
+                for k, idx, key in (('让胜', 0, 'official_hcp_win'),
+                                    ('让平', 1, 'official_hcp_draw'),
+                                    ('让负', 2, 'official_hcp_lose')):
+                    o = _fnum(m.get(key))
+                    if o <= 1.01:
+                        continue
+                    p_model = w * ah_model[idx] + (1 - w) * ah_mkt[idx]
+                    anom = abs(ah_model[idx] - ah_mkt[idx]) > _HIT_ANOMALY_PP
+                    prob = ah_mkt[idx] if anom else max(ah_model[idx], ah_mkt[idx])
+                    out.append({'market': 'AH', 'label': '%s %+g' % (k, line), 'odds': round(o, 2),
+                                'prob': round(prob, 4), 'prob_model': round(p_model, 4),
+                                'source': '市场' if ah_mkt[idx] >= ah_model[idx] else '模型',
+                                'anomaly': bool(anom), 'ev': round(prob * o - 1.0, 4)})
+
+    lam_h, lam_a = _fnum(mc.get('lam_h')), _fnum(mc.get('lam_a'))
+    if lam_h > 0 and lam_a > 0:
+        mp = _htft_prob_map(lam_h, lam_a)
+        if mp:
+            mk = {}
+            tot_inv = 0.0
+            for lab_cn, key in _HTFT_ODDS_KEYS:
+                o = _fnum(m.get(key))
+                if o > 1.01:
+                    mk[lab_cn] = o
+                    tot_inv += 1.0 / o
+            for code, p_model_raw in mp.items():
+                lab_cn = _HTFT_LABELS.get(code, code)
+                o = mk.get(lab_cn)
+                if not o:
+                    continue
+                p_mkt = (1.0 / o) / tot_inv if tot_inv > 0 else 0.0
+                p_model = w * p_model_raw + (1 - w) * p_mkt
+                anom = abs(p_model_raw - p_mkt) > _HIT_ANOMALY_PP
+                prob = p_mkt if anom else max(p_model_raw, p_mkt)
+                out.append({'market': 'HTFT', 'label': lab_cn, 'odds': round(o, 2),
+                            'prob': round(prob, 4), 'prob_model': round(p_model, 4),
+                            'source': '市场' if p_mkt >= p_model_raw else '模型',
+                            'anomaly': bool(anom), 'ev': round(prob * o - 1.0, 4)})
+    return out
+
+
+def build_hit_picks(m, mc, top_n=3):
+    """命中优先候选：按概率过滤后取前 N 个（每场最多 top_n 个玩法各一个）。"""
+    if not HIT_ENABLED:
+        return []
+    cands = _hit_candidates(m, mc)
+    keep = []
+    best_by_market = {}
+    for c in cands:
+        mk = c['market']
+        if c.get('anomaly'):
+            continue
+        if c['prob'] < HIT_FLOOR.get(mk, 1.1):
+            continue
+        if c['odds'] > HIT_MAX_ODDS.get(mk, 99):
+            continue
+        if c['ev'] < HIT_EV_TOLERANCE.get(mk, -0.20):
+            continue
+        if mk not in best_by_market or c['prob'] > best_by_market[mk]['prob']:
+            best_by_market[mk] = c
+    for mk in ('1X2', 'AH', 'HTFT'):
+        if mk in best_by_market:
+            c = dict(best_by_market[mk])
+            if mk == 'HTFT':
+                # 半全场九选一，竞彩抽水约 45%，任何一注长期都是明显负期望。
+                # 它只用来回答"最可能打成什么"，不作为下注建议。
+                c['hit_note'] = '仅作预测 · 半全场抽水约 45%，不建议下注'
+            else:
+                c['hit_note'] = '命中优先 · 期望为负' if c['ev'] < 0 else '命中优先 · 期望为正'
+            keep.append(c)
+    keep.sort(key=lambda c: -c['prob'])
+    return keep[:top_n]
 
 
 def _value_analysis(win_odds, draw_odds, lose_odds, lam_h, lam_a):
@@ -1106,8 +1288,14 @@ def analyze_single_match(match, standings=None, prediction=None):
     if _mc and _has_1x2:
         _odds_map = {'胜': match.get('win_odds'), '平': match.get('draw_odds'), '负': match.get('lose_odds')}
         _p_map = {'胜': _mc['p_home'], '平': _mc['p_draw'], '负': _mc['p_away']}
-        # 选"单位风险期望收益最高"的选项，而不是"概率最高"的选项（见 _pick_by_ev）
-        predicted_option, _model_edge, _model_evs, _model_no_bet = _pick_by_ev(_p_map, _odds_map)
+        # 方向：默认按"单位风险期望最高"（_pick_by_ev）；
+        # HIT_MODE 打开时改按"概率最高"——用户要的是命中率，代价是期望可能变负，
+        # 所以每注都会带 prob / ev 两个数字，页面照实展示。
+        if HIT_ENABLED:
+            predicted_option = max(_p_map, key=lambda k: _p_map[k])
+            _model_edge, _model_evs, _model_no_bet = _pick_by_ev(_p_map, _odds_map)[1:]
+        else:
+            predicted_option, _model_edge, _model_evs, _model_no_bet = _pick_by_ev(_p_map, _odds_map)
         confidence_score = max(0.05, min(0.95, float(_p_map[predicted_option])))
         _model_used = True
 
@@ -1507,6 +1695,11 @@ def analyze_single_match(match, standings=None, prediction=None):
         result['bet_hint'] = _build_bet_hint(_hint_m, _mc)
     except Exception:
         result['bet_hint'] = None
+    # 命中优先候选：胜平负 / 让球 / 半全场各一条，按概率过线才给
+    try:
+        result['hit_picks'] = build_hit_picks(_hint_m, _mc)
+    except Exception:
+        result['hit_picks'] = []
     result['goal_distribution'] = goal_dist
     result['over25_prob'] = over25_prob
     result['injury_impact'] = injury_impact
