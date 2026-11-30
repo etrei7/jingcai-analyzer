@@ -22,6 +22,16 @@ _intl_pending = False
 _CACHE_TTL = 180
 
 
+def match_event_id(m):
+    """国际赔率缓存用的场次键：优先 Bzzoiro 事件ID，其次原始编号。
+
+    2026-11-30 修复：这里原先只读 raw_event_id，而竞彩场次的 raw_event_id 是
+    「周一001」这类编号，永远不在缓存里（缓存按数字事件ID存），导致 /api/data
+    路径一直没有国际盘。与 app.py 的统一取法保持一致。
+    """
+    return str(m.get('bz_event_id') or m.get('raw_event_id') or '')
+
+
 def _refresh_intl_async(matches):
     """后台线程拉取国际博彩公司赔率；完成后注入当前已缓存的 payload。
     不阻塞主构建（主构建超时会降级为模拟数据，代价太大）。"""
@@ -46,7 +56,7 @@ def _refresh_intl_async(matches):
                     cached = _cache.get('data')
                     if cached and cached.get('payload'):
                         for m in cached['payload'].get('matches', []):
-                            eid = str(m.get('raw_event_id', '') or '')
+                            eid = match_event_id(m)
                             if eid in res:
                                 m['intl_odds'] = res[eid]
                                 if res[eid].get('movement'):
@@ -142,7 +152,7 @@ def _build_payload():
     try:
         with _intl_lock:
             for m in matches:
-                eid = str(m.get('raw_event_id', '') or '')
+                eid = match_event_id(m)
                 if eid in _intl_cache:
                     m['intl_odds'] = _intl_cache[eid]
                     if _intl_cache[eid].get('movement'):
