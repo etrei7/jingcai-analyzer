@@ -951,12 +951,15 @@ _ODDS_PARAM_NAMES = ('match', 'event', 'match_id', 'fixture')
 # 「到底哪个参数名才真的按场次过滤」，不打印任何密钥。
 _INTL_DEBUG = {}
 _INTL_DEBUG_MAX = 8
+_LAST_RAW_KEYS = []
 
 
 def intl_debug():
     """返回最近几次国际赔率取数的尝试记录（供 /health 诊断用）。"""
     try:
-        return {k: dict(v) for k, v in list(_INTL_DEBUG.items())[-_INTL_DEBUG_MAX:]}
+        out = {k: dict(v) for k, v in list(_INTL_DEBUG.items())[-_INTL_DEBUG_MAX:]}
+        out['_raw_keys'] = list(_LAST_RAW_KEYS)
+        return out
     except Exception:
         return {}
 
@@ -993,6 +996,12 @@ def _fetch_event_odds(eid, side_map):
             tried.append(name + ':err')
             continue
         tried.append('%s:%d' % (name, len(records)))
+        if records:
+            global _LAST_RAW_KEYS
+            try:
+                _LAST_RAW_KEYS = sorted(str(k) for k in records[0].keys())
+            except Exception:
+                _LAST_RAW_KEYS = []
         if not records:
             continue
         records, _ = _filter_records_by_event(records, eid)
