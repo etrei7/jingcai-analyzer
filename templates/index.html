@@ -675,6 +675,8 @@ img,svg,table{max-width:100%}
 .ok-tag.conf{color:var(--text);background:var(--bar-track);border:1px solid var(--border-light)}
 .ok-tag.basis{color:var(--text-muted);background:transparent;border:1px dashed var(--border-light);font-weight:600}
 .pb-basis{opacity:.85;font-weight:600;margin-left:3px}
+.pb-buy{display:inline-block;margin-left:5px;padding:1px 6px;border-radius:999px;background:rgba(16,185,129,.16);color:#047857;font-weight:600;font-size:.72rem;white-space:nowrap}
+.pb-nobuy{background:rgba(148,163,184,.20);color:#475569}
 .num-sub{font-size:0.62rem;font-weight:600;color:var(--text-muted);margin-left:2px;white-space:nowrap}
 .hr-meta{font-size:0.62rem;color:var(--text-muted);white-space:normal;overflow-wrap:anywhere}
 .link-btn{display:inline-flex;align-items:center;min-height:26px;padding:0 8px;margin-left:4px;font-size:0.7rem;font-weight:700;color:var(--primary);background:var(--primary-soft);border:1px solid var(--primary);border-radius:6px;cursor:pointer;touch-action:manipulation}
@@ -1397,8 +1399,26 @@ function renderPredictionBadge(m) {
   var bgColor = best === '胜' ? 'var(--home)' : (best === '平' ? '#94a3b8' : 'var(--away)');
   return '<span class="pred-badge" style="background:' + bgColor + '" title="' + esc(title) + '">'
     + (lv ? '信心等级 ' + esc(lv) + ' · ' : '') + '倾向 ' + esc(best)
+    + betHintInline(m)
     + (k && mp[k] != null ? ' <span class="pb-basis">模型 ' + mp[k] + '%</span>' : '')
     + '</span>';
+}
+
+// 胜负方向后面的括弧：根据盘口告诉用户"具体怎么买"
+// 有官方让球盘时在"独赢/让球"里挑命中率最高且期望为正的一注；都不为正时明确说不建议
+function betHintInline(m) {
+  var h = m && m.bet_hint;
+  if (!h || !h.text) return '';
+  var pct = (h.prob != null) ? Math.round(h.prob * 100) : null;
+  if (h.no_bet) {
+    var ev = (h.ev != null) ? ((h.ev * 100).toFixed(1) + '%') : '—';
+    return ' <span class="pb-buy pb-nobuy" title="' + esc('最佳一注是 ' + h.text + '，但期望为 ' + ev + '，长期不划算') + '">（不建议买，最优期望 ' + esc(ev) + '）</span>';
+  }
+  var tip = '命中率口径：模型融合概率 ' + (pct != null ? pct + '%' : '—') + '，期望 ' + ((h.ev * 100).toFixed(1)) + '%';
+  if (h.reach != null && h.reach_text) tip += '；本场最高可达 ' + Math.round(h.reach * 100) + '%（' + h.reach_text + '）';
+  if (h.alt && h.alt.text) tip += '；备选 ' + h.alt.text + '（' + Math.round(h.alt.prob * 100) + '%）';
+  return ' <span class="pb-buy" title="' + esc(tip) + '">（买 ' + esc(h.text)
+    + (pct != null ? ' · ' + pct + '%' : '') + '）</span>';
 }
 
 function renderOddsMove(m) {
