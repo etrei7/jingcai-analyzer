@@ -325,13 +325,13 @@ def _parse_event_to_match(event):
 
 
 _enrich_events_cache = {'ts': 0.0, 'list': []}
-_enrich_events_lock = threading.Lock()
+# 注意：这里不能用 threading.Lock —— PA 以 fork 方式起 worker，
+# 锁若在构建进程里被持有，会被子进程继承成"永久上锁"，富化线程随即死等。
 _ENRICH_TTL = 600  # 富化用赛事列表缓存 10 分钟（前端每 30s 轮询，避免重复拉取）
 
 
 _enrich_refreshing = False
 _enrich_disk_loaded = False
-_enrich_disk_lock = threading.Lock()
 _ENRICH_DISK_TTL = 3 * 3600  # 磁盘缓存最多用 3 小时（跨 worker 冷启动用）
 
 
@@ -352,30 +352,29 @@ def _enrich_events_path():
 def _load_enrich_events_disk():
     """从磁盘恢复富化赛事列表（只做一次），过期则不用。
 
-    用锁串行化：启动预热线程与首个请求可能同时进来，若先置 loaded=True 再读文件，
-    后到者会看到"已加载但列表为空"，第一批请求就会退回"富化 0 场"。
+    这里刻意**不用 threading.Lock**：PA 用 fork 起 worker，若构建进程在导入期
+    正好有线程持锁，子进程会继承"已上锁"的互斥量，之后所有加锁操作永久阻塞
+    （线上表现就是 /api/analyze 卡满 20s 预算、富化恒为 0 场）。
+    只用布尔占位，竞争最坏是重复读一次文件。
     """
     global _enrich_disk_loaded
-    with _enrich_disk_lock:
-        if _enrich_disk_loaded:
-            return
-        try:
-            path = _enrich_events_path()
-            if os.path.exists(path):
-                with open(path, 'r', encoding='utf-8') as fh:
-                    data = json.load(fh)
-                lst = data.get('list') or []
-                ts = float(data.get('ts') or 0)
-                if lst and (time.time() - ts) < _ENRICH_DISK_TTL:
-                    with _enrich_events_lock:
-                        if not _enrich_events_cache['list']:
-                            _enrich_events_cache['list'] = lst
-                            _enrich_events_cache['ts'] = ts
-                    logger.info('[Bzzoiro] 富化赛事列表从磁盘恢复 %d 条', len(lst))
-        except Exception as e:
-            logger.warning('[Bzzoiro] 富化列表磁盘恢复失败: %s', e)
-        finally:
-            _enrich_disk_loaded = True
+    if _enrich_disk_loaded:
+        return
+    _enrich_disk_loaded = True
+    try:
+        path = _enrich_events_path()
+        if os.path.exists(path):
+            with open(path, 'r', encoding='utf-8') as fh:
+                data = json.load(fh)
+            lst = data.get('list') or []
+            ts = float(data.get('ts') or 0)
+            if lst and (time.time() - ts) < _ENRICH_DISK_TTL:
+                if not _enrich_events_cache['list']:
+                    _enrich_events_cache['list'] = lst
+                    _enrich_events_cache['ts'] = ts
+                logger.info('[Bzzoiro] 富化赛事列表从磁盘恢复 %d 条', len(lst))
+    except Exception as e:
+        logger.warning('[Bzzoiro] 富化列表磁盘恢复失败: %s', e)
 
 
 def _save_enrich_events_disk(lst):
@@ -411,25 +410,22 @@ def enrich_state():
 def _refresh_enrich_events_async(limit=40):
     """后台刷新富化用赛事列表（不阻塞请求）。"""
     global _enrich_refreshing
-    with _enrich_events_lock:
-        if _enrich_refreshing:
-            return
-        _enrich_refreshing = True
+    if _enrich_refreshing:
+        return
+    _enrich_refreshing = True
 
     def work():
         global _enrich_refreshing
         try:
             lst = fetch_events(date_from=None, date_to=None, limit=limit)
             if lst:
-                with _enrich_events_lock:
-                    _enrich_events_cache['list'] = lst
-                    _enrich_events_cache['ts'] = time.time()
+                _enrich_events_cache['list'] = lst
+                _enrich_events_cache['ts'] = time.time()
                 _save_enrich_events_disk(lst)
         except Exception as e:
             logger.warning('[Bzzoiro] enrich events refresh failed: %s', e)
         finally:
-            with _enrich_events_lock:
-                _enrich_refreshing = False
+            _enrich_refreshing = False
 
     threading.Thread(target=work, daemon=True).start()
 
@@ -438,18 +434,14 @@ def _cached_bz_events(limit=40):
     """Bzzoiro 赛事列表缓存（供竞彩富化使用）。
     stale-while-revalidate：未过期直接返回；过期/为空时**立即返回旧值**并后台刷新，
     不阻塞请求（首次可能为空，下一轮刷新即可用）。"""
-    with _enrich_events_lock:
-        cached = _enrich_events_cache['list']
-        fresh = bool(cached) and (time.time() - _enrich_events_cache['ts']) < _ENRICH_TTL
-        if fresh:
-            return cached
+    cached = _enrich_events_cache['list']
+    if cached and (time.time() - _enrich_events_cache['ts']) < _ENRICH_TTL:
+        return cached
     _load_enrich_events_disk()
-    with _enrich_events_lock:
-        cached = _enrich_events_cache['list']
+    cached = _enrich_events_cache['list']
     if cached:
         # 磁盘恢复的旧值：先返回它，再由后台刷新更新
-        # 注意：这里必须先释放 _enrich_events_lock 再触发刷新，
-        # 否则 _refresh_enrich_events_async 内部再次加同一把非重入锁 → 死锁。
+        # 刷新在后台线程里做，不阻塞本次请求。
         _refresh_enrich_events_async(limit)
         return cached
     _refresh_enrich_events_async(limit)
