@@ -85,13 +85,29 @@ def main():
                                                   strong_home['handicap_draw_odds'],
                                                   strong_home['handicap_lose_odds'])))
 
-    print('[5] 串关组合生成')
-    from data_generator import generate_matches
-    anl = an.analyze_matches(generate_matches(12), {}, {})
-    recs = an.generate_parlay_recommendations(anl)
-    check('有推荐方案', len(recs) > 0)
-    check('方案含每场明细', all('matches_detail' in r for r in recs))
-    check('组合赔率>0', all((r.get('combo_odds') or 0) > 0 for r in recs))
+    print('[5] 串关组合生成（A 方案：双闸门）')
+    def _leg(mid, p, o):
+        return {'match_id': mid, 'league': 'L', 'home_team': mid + 'H', 'away_team': mid + 'A',
+                'started': False,
+                'bet_hint': {'text': '独赢 主胜 @%s' % o, 'market': '1x2', 'side': 'home',
+                             'label': '胜', 'odds': o, 'prob': p,
+                             'ev': round(p * o - 1, 4), 'no_bet': False}}
+    m1 = _leg('周一001', 0.70, 1.50)
+    m2 = _leg('周一002', 0.68, 1.55)
+    m3 = _leg('周一003', 0.66, 1.60)
+    low_p = _leg('周一004', 0.60, 1.50)   # 命中率不够
+    neg_ev = _leg('周一005', 0.80, 1.15)  # 命中率高但期望为负
+    recs = an.generate_parlay_recommendations([m1, m2, m3, low_p, neg_ev, {'match_id': 'x1'}])
+    check('有双闸门方案', len(recs) >= 1)
+    check('方案类型为双闸门', all(r['plan_type'].startswith('双闸门') for r in recs))
+    check('联合期望为正', all(r['combined_ev'] > 0 for r in recs))
+    check('联合命中=各腿相乘', abs(recs[0]['combined_prob'] - 0.70 * 0.68) < 1e-6)
+    check('不合格腿被剔除',
+          all('周一004' not in r['name'] and '周一005' not in r['name'] for r in recs))
+    check('每腿概率≥65%且期望≥0',
+          all((leg.get('prob') or 0) >= 0.65 and (leg.get('ev') or 0) >= 0
+              for r in recs for leg in r['matches_detail']))
+    check('空输入返回空', an.generate_parlay_recommendations([]) == [])
 
     print('[6] 缺字段/None 不崩')
     bad_cases = [
