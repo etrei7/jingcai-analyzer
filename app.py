@@ -639,17 +639,22 @@ def analyze_data():
         # 超时就先用未富化的数据出结论——分析本身不依赖富化，富化只影响展示与少量先验，
         # 不能因为它让首页一直转圈。
         _enrich_budget = float(os.environ.get('ENRICH_BUDGET_SEC', '20') or 20)
+        _enr_meta = {'budget': _enrich_budget}
         try:
             import copy as _copy
+            import time as _time
             from concurrent.futures import ThreadPoolExecutor
             _plain = [_copy.deepcopy(m) for m in matches]
+            _t0 = _time.time()
 
             def _enrich_all(_ms):
                 try:
-                    from bizzoiro_client import enrich_jingcai_matches
-                    _ms, _ = enrich_jingcai_matches(_ms)
-                except Exception:
-                    pass
+                    import bizzoiro_client as _bz
+                    _enr_meta['cache_len'] = len(_bz._enrich_events_cache.get('list') or [])
+                    _ms, _n = _bz.enrich_jingcai_matches(_ms)
+                    _enr_meta['matched'] = _n
+                except Exception as _e:
+                    _enr_meta['err'] = str(_e)[:120]
                 try:
                     from bizzoiro_client import fetch_h2h_and_form
                     fetch_h2h_and_form(_ms)
@@ -662,10 +667,13 @@ def analyze_data():
                 _fut = _ex.submit(_enrich_all, _plain)
                 try:
                     matches = _fut.result(timeout=_enrich_budget)
+                    _enr_meta['timed_out'] = False
                 except Exception:
+                    _enr_meta['timed_out'] = True
                     logging.warning('[analyze] 富化超过 %.0fs，先返回未富化结果', _enrich_budget)
                     matches = _plain
             finally:
+                _enr_meta['sec'] = round(_time.time() - _t0, 1)
                 _ex.shutdown(wait=False)
         except Exception:
             pass
@@ -773,6 +781,7 @@ def analyze_data():
             daily_report = None
         return jsonify({
             'policy': policy_info,
+            'enrich': _enr_meta,
             'matches': analyzed, 'recommendations': recommendations,
             'total_goals_recs': total_goals_recs, 'value_recs': value_recs,
             'daily_report': daily_report,
