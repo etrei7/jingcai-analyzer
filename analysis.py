@@ -126,6 +126,36 @@ def _pick_by_ev(p_map, o_map, min_kelly=0.01, max_odds=8.0, min_prob=0.10):
     return best, evs[best], evs, True
 
 
+def hit_board(matches, min_prob=0.65, limit=5):
+    """高命中候选榜：只按"命中概率"排序，回答"想提胜率该买哪几场"。
+
+    与 edge_board 的分工：那个找"期望最高的边"（命中率通常 20–30%），
+    这个找"命中率最高的注"（赔率低、期望可能为负）。两者并列展示，
+    用户才知道自己是在追胜率还是在追期望。
+    """
+    rows = []
+    for m in matches or []:
+        h = m.get('bet_hint') or {}
+        if not h.get('text'):
+            continue
+        try:
+            p = float(h.get('prob') or 0)
+            o = float(h.get('odds') or 0)
+            ev = float(h.get('ev') or 0)
+        except (TypeError, ValueError):
+            continue
+        if p < min_prob or o <= 1.01:
+            continue
+        rows.append({'match_id': m.get('match_id'),
+                     'home_team': m.get('home_team'), 'away_team': m.get('away_team'),
+                     'text': h['text'], 'odds': round(o, 2),
+                     'prob': round(p, 4), 'prob_pct': round(p * 100, 1),
+                     'ev': round(ev, 4), 'ev_pct': round(ev * 100, 1),
+                     'no_bet': bool(h.get('no_bet'))})
+    rows.sort(key=lambda r: (-r['prob'], -r['ev']))
+    return rows[:limit]
+
+
 def _ah_probs_from_lambdas(lam_h, lam_a, line, max_goals=8):
     """由模型 λ 推让球盘三项概率（含走盘不单列，按 adj>0/=/<0 归类）。
 
