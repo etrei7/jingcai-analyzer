@@ -971,7 +971,8 @@ def intl_debug():
 # 探测「有没有按场次取赔率的端点」用的缓存，避免每次 /health 都打外网
 _PROBE_EID = ''
 _PROBE_CACHE = {'ts': 0.0, 'eid': '', 'data': {}}
-_PROBE_PATHS = ('/events/%s/', '/events/%s/odds/', '/odds/%s/', '/events/%s/predictions/')
+_PROBE_PATHS = ('/events/%s/', '/odds/%s/', '/odds/%s/?market=1x2', '/odds/%s/?market=1x2&limit=200',
+                '/odds/%s/?limit=200', '/odds/%s/?bookmaker=bet365')
 
 
 def probe_odds_endpoints(eid, max_age=900):
@@ -991,13 +992,22 @@ def probe_odds_endpoints(eid, max_age=900):
         try:
             r = requests.get(BASE_URL + path, headers=_headers(), timeout=12)
             keys = []
+            is_list = False
+            n = 0
             try:
                 j = r.json()
                 if isinstance(j, dict):
                     keys = sorted(str(k) for k in j.keys())[:12]
+                    n = 1
+                elif isinstance(j, list):
+                    is_list = True
+                    n = len(j)
+                    if j and isinstance(j[0], dict):
+                        keys = sorted(str(k) for k in j[0].keys())[:12]
             except Exception:
                 pass
-            out[path] = {'code': r.status_code, 'keys': keys, 'body': (r.text or '')[:160]}
+            out[path] = {'code': r.status_code, 'list': is_list, 'n': n,
+                         'keys': keys, 'body': (r.text or '')[:140]}
         except Exception as e:
             out[path] = {'code': 0, 'error': str(e)[:80]}
     try:
