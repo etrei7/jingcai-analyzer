@@ -838,6 +838,9 @@ def fetch_intl_odds_for_matches(matches, max_matches=6):
         records, tried, param_used = _fetch_event_odds(eid, _SIDE)
         done += 1
         try:
+            global _PROBE_EID
+            if not _PROBE_EID:
+                _PROBE_EID = eid
             _INTL_DEBUG[eid] = {'tried': tried, 'param': param_used,
                                 'raw': len(records or []), 'kept': bool(records)}
             while len(_INTL_DEBUG) > _INTL_DEBUG_MAX:
@@ -959,9 +962,49 @@ def intl_debug():
     try:
         out = {k: dict(v) for k, v in list(_INTL_DEBUG.items())[-_INTL_DEBUG_MAX:]}
         out['_raw_keys'] = list(_LAST_RAW_KEYS)
+        out['_endpoints'] = probe_odds_endpoints(_PROBE_EID)
         return out
     except Exception:
         return {}
+
+
+# 探测「有没有按场次取赔率的端点」用的缓存，避免每次 /health 都打外网
+_PROBE_EID = ''
+_PROBE_CACHE = {'ts': 0.0, 'eid': '', 'data': {}}
+_PROBE_PATHS = ('/events/%s/', '/events/%s/odds/', '/odds/%s/', '/events/%s/predictions/')
+
+
+def probe_odds_endpoints(eid, max_age=900):
+    """探测几个可能的「按场次取赔率」端点，返回状态码与返回字段名。
+
+    只给 /health 用：确认上游到底有没有可用于单场的赔率来源。不输出密钥。
+    """
+    eid = str(eid or '')
+    if not eid:
+        return {}
+    now = time.time()
+    if _PROBE_CACHE['eid'] == eid and now - _PROBE_CACHE['ts'] < max_age:
+        return dict(_PROBE_CACHE['data'])
+    out = {}
+    for tpl in _PROBE_PATHS:
+        path = tpl % eid
+        try:
+            r = requests.get(BASE_URL + path, headers=_headers(), timeout=12)
+            keys = []
+            try:
+                j = r.json()
+                if isinstance(j, dict):
+                    keys = sorted(str(k) for k in j.keys())[:12]
+            except Exception:
+                pass
+            out[path] = {'code': r.status_code, 'keys': keys, 'body': (r.text or '')[:160]}
+        except Exception as e:
+            out[path] = {'code': 0, 'error': str(e)[:80]}
+    try:
+        _PROBE_CACHE.update({'ts': now, 'eid': eid, 'data': dict(out)})
+    except Exception:
+        pass
+    return out
 
 
 def _implied_sum(best):
