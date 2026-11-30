@@ -166,6 +166,36 @@ def _verdict(st, grade, estimated):
     return ('watch', '与盈亏线无显著差异（edge %.1fpp，p=%.2f），维持观察、控制仓位' % (edge, p))
 
 
+def prob_bands(bets):
+    """按"模型给这注的概率"分档回测：回答"70% 命中率到底能不能做到"。
+
+    为什么必须这样切：整体命中率会被高赔冷门稀释，看不出"高把握档"是否真高。
+    分档后每一档的盈亏线是 mean(1/赔率)，命中率高于它才算真的赢过市场。
+    """
+    bands = ((0.70, 1.01, '≥70%（要的档位）'), (0.60, 0.70, '60–70%'),
+             (0.50, 0.60, '50–60%'), (0.40, 0.50, '40–50%'), (0.0, 0.40, '<40%'))
+    out = []
+    for lo, hi, label in bands:
+        sel = []
+        for b in bets:
+            try:
+                p = float(b.predicted_prob)
+            except (TypeError, ValueError):
+                continue
+            if b.predicted_prob is not None and lo <= p < hi:
+                sel.append(b)
+        if not sel:
+            continue
+        st = _stat_block(sel)
+        out.append({'band': label, 'lo': lo, 'hi': min(hi, 1.0),
+                    'n': st['n'], 'wins': st['wins'], 'hit_rate': st['hit_rate'],
+                    'hit_ci': st['hit_ci'], 'required_rate': st['required_rate'],
+                    'edge_pp': st['edge_pp'], 'roi': st['roi'],
+                    'avg_odds': st['avg_odds'],
+                    'grade': _grade(st['n'], st['p_value'], st['edge_pp'], st['roi'])})
+    return out
+
+
 def _settle_audit(bets):
     """结算自检：对有比分快照的注单，用比分重算胜平负，看是否与库里 outcome 一致。
     历史行没有比分是常态（2026-11-23 才加列），所以这里同时也报告覆盖率。"""
@@ -291,5 +321,9 @@ def review(period='all', min_n=MIN_N):
                   '判定为"战绩存疑"（先查结算与数据匹配，再谈模型好坏）。',
         'headline': head,
         'audit': audit,
+        # 概率分档：直接回答"把胜率提到 70% 可行吗"
+        'prob_bands': prob_bands([b for b in rows
+                                  if (b.play_type or '') == '1X2'
+                                  and not getattr(b, 'estimated', False)]),
         'plays': plays,
     }
