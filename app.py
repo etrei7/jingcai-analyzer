@@ -1019,11 +1019,14 @@ def health():
         pass
     try:
         import bizzoiro_client
-        info['bzzoiro'] = bizzoiro_client.api_probe()
+        _bz_info = bizzoiro_client.api_probe()
+        info['bzzoiro'] = _bz_info
+        info['bizzoiro'] = _bz_info
         info['intl_odds'] = bizzoiro_client.intl_debug()
         info['enrich'] = bizzoiro_client.enrich_state()
-    except Exception:
-        pass
+    except Exception as e:
+        info['bzzoiro'] = {'ok': False, 'error': 'probe crashed: ' + str(e)[:200]}
+        info['bizzoiro'] = info['bzzoiro']
     return jsonify(info)
 
 
