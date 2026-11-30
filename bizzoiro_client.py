@@ -444,10 +444,12 @@ def _cached_bz_events(limit=40):
     _load_enrich_events_disk()
     with _enrich_events_lock:
         cached = _enrich_events_cache['list']
-        if cached:
-            # 磁盘恢复的旧值：先返回它，再由下面的后台刷新更新
-            _refresh_enrich_events_async(limit)
-            return cached
+    if cached:
+        # 磁盘恢复的旧值：先返回它，再由后台刷新更新
+        # 注意：这里必须先释放 _enrich_events_lock 再触发刷新，
+        # 否则 _refresh_enrich_events_async 内部再次加同一把非重入锁 → 死锁。
+        _refresh_enrich_events_async(limit)
+        return cached
     _refresh_enrich_events_async(limit)
     return cached or []
 
