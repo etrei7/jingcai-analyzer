@@ -122,6 +122,34 @@ def main():
         lo0, hi0 = pr.wilson_interval(0, 0)
         check('零样本返回 (0,0)', (lo0, hi0) == (0.0, 0.0))
 
+        print('[7] 按模型概率分档（回答"能不能做到 70%"）')
+        # 高概率档：20 注 p=0.75、赔率 1.35 → 命中线 74.1%
+        hi_band = []
+        for i in range(20):
+            hi_band.append(BtBet(match_id='P%d' % i, play_type='1X2', pick='H', odds=1.35,
+                                 stake=1.0, outcome=('win' if i < 15 else 'lose'),
+                                 predicted_prob=0.75, estimated=False, jingcai=True,
+                                 pnl=(0.35 if i < 15 else -1.0)))
+        # 低概率档：10 注 p=0.30、赔率 3.6 → 命中线 27.8%
+        lo_band = []
+        for i in range(10):
+            lo_band.append(BtBet(match_id='Q%d' % i, play_type='1X2', pick='A', odds=3.6,
+                                 stake=1.0, outcome=('win' if i < 2 else 'lose'),
+                                 predicted_prob=0.30, estimated=False, jingcai=True,
+                                 pnl=(2.6 if i < 2 else -1.0)))
+        bands = pr.prob_bands(hi_band + lo_band)
+        names = [b['band'] for b in bands]
+        check('出现 ≥70% 档', any('70' in n for n in names), names)
+        top = [b for b in bands if '70' in b['band']][0]
+        check('70% 档命中 75%', abs(top['hit_rate'] - 75.0) < 0.01, top['hit_rate'])
+        check('70% 档盈亏线按 mean(1/赔率)', abs(top['required_rate'] - 74.07) < 0.05, top['required_rate'])
+        check('70% 档 edge 为正但极薄', -1.0 < top['edge_pp'] < 2.0, top['edge_pp'])
+        low = [b for b in bands if b['band'].startswith('<40')][0]
+        check('低概率档样本 10', low['n'] == 10, low['n'])
+        check('缺 predicted_prob 的注不进分档', pr.prob_bands([BtBet(
+            match_id='R1', play_type='1X2', pick='H', odds=2.0, stake=1.0,
+            outcome='win', predicted_prob=None, jingcai=True)]) == [])
+
     print()
     print('RESULT: ' + ('ALL OK' if OK else 'HAS FAILURES'))
     return 0 if OK else 1
