@@ -822,6 +822,7 @@ def fetch_intl_odds_for_matches(matches, max_matches=6):
       ② 同一批调用里若两个不同事件拿到完全相同的报价指纹，判为串场，丢弃并记录。
     宁可没有国际盘（走 fallback），也不要把别场的赔率当成这场的。
     """
+    global _PROBE_EID
     if not API_KEY:
         return {}
     _SIDE = {'HOME': 'home', 'DRAW': 'draw', 'AWAY': 'away'}
@@ -835,10 +836,52 @@ def fetch_intl_odds_for_matches(matches, max_matches=6):
         eid = str(m.get('bz_event_id') or m.get('raw_event_id', '') or '')
         if not eid.isdigit():
             continue
+        # 主路径：事件详情自带 1x2 赔率（唯一「按场次」的真实来源）
+        detail = _event_detail_best(eid)
+        if detail:
+            best, extra = detail
+            bms = [{'code': 'bz_consensus', 'name': 'Bzzoiro 共识',
+                    'home': {'odds': best['home'], 'prev': 0, 'move': ''},
+                    'draw': {'odds': best['draw'], 'prev': 0, 'move': ''},
+                    'away': {'odds': best['away'], 'prev': 0, 'move': ''}}]
+            intl[eid] = {
+                'bookmakers': bms,
+                'best': best,
+                'movement': {'trend': {'home': 0, 'draw': 0, 'away': 0, 'total': 0},
+                             'pressure_side': '资金均衡'},
+                'count': 1,
+                'totals': extra,
+                'meta': {'raw': 1, 'filter': 'event_detail', 'verified': True,
+                         'param': 'event_detail',
+                         'implied_sum': round(_implied_sum(best), 3)},
+            }
+            done += 1
+            try:
+                if not _PROBE_EID:
+                    _PROBE_EID = eid
+                _INTL_DEBUG[eid] = {'tried': ['event_detail:1'], 'param': 'event_detail',
+                                    'raw': 1, 'kept': True}
+                while len(_INTL_DEBUG) > _INTL_DEBUG_MAX:
+                    _INTL_DEBUG.pop(next(iter(_INTL_DEBUG)))
+            except Exception:
+                pass
+            continue
+
+        # 兼容路径：旧 /odds/ 接口（实测忽略场次过滤，默认关闭）
+        if str(os.environ.get('BZZOIRO_ODDS_LEGACY', '0')).lower() not in ('1', 'true', 'yes'):
+            done += 1
+            try:
+                _INTL_DEBUG[eid] = {'tried': ['event_detail:0'], 'param': '',
+                                    'raw': 0, 'kept': False}
+                while len(_INTL_DEBUG) > _INTL_DEBUG_MAX:
+                    _INTL_DEBUG.pop(next(iter(_INTL_DEBUG)))
+            except Exception:
+                pass
+            continue
+
         records, tried, param_used = _fetch_event_odds(eid, _SIDE)
         done += 1
         try:
-            global _PROBE_EID
             if not _PROBE_EID:
                 _PROBE_EID = eid
             _INTL_DEBUG[eid] = {'tried': tried, 'param': param_used,
@@ -1019,11 +1062,6 @@ def probe_odds_endpoints(eid, max_age=900):
                             fmt = out.setdefault('_odds_fields', {}).setdefault(path, {})
                             for ok in okeys:
                                 fmt[ok] = j[0].get(ok)
-                elif isinstance(j, list):
-                    is_list = True
-                    n = len(j)
-                    if j and isinstance(j[0], dict):
-                        keys = sorted(str(k) for k in j[0].keys())[:12]
             except Exception:
                 pass
             out[path] = {'code': r.status_code, 'list': is_list, 'n': n,
@@ -1051,6 +1089,53 @@ def _implied_sum(best):
 def _plausible_best(best, lo=0.90, hi=1.12):
     s = _implied_sum(best)
     return lo <= s <= hi
+
+
+# 事件详情里的 1x2 赔率（单家公司/共识价），带 5 分钟缓存，避免同一场反复打。
+_EVENT_ODDS_CACHE = {}
+_EVENT_ODDS_TTL = 300
+_EVENT_ODDS_MAX = 400
+
+
+def _event_detail_best(eid):
+    """从 /events/{id}/ 取 1x2 赔率（这是唯一按场次返回的真实来源）。
+
+    返回 (best, extra) 或 None。best 三路缺一/隐含概率离谱都返回 None。
+    /odds/?match=... 实测忽略过滤条件，只能作为历史兼容保留。
+    """
+    eid = str(eid or '')
+    if not eid:
+        return None
+    now = time.time()
+    hit = _EVENT_ODDS_CACHE.get(eid)
+    if hit and now - hit[0] < _EVENT_ODDS_TTL:
+        return hit[1]
+    try:
+        r = requests.get(f'{BASE_URL}/events/{eid}/', headers=_headers(), timeout=12)
+        r.raise_for_status()
+        ev = r.json() or {}
+    except Exception:
+        ev = {}
+    res = None
+    if isinstance(ev, dict):
+        def _f(k):
+            try:
+                return float(ev.get(k) or 0)
+            except (TypeError, ValueError):
+                return 0.0
+        best = {'home': _f('odds_home'), 'draw': _f('odds_draw'), 'away': _f('odds_away')}
+        if all(best.values()) and _plausible_best(best):
+            extra = {k: ev.get(k) for k in
+                     ('odds_over_25', 'odds_under_25', 'odds_btts_yes', 'odds_btts_no')
+                     if ev.get(k)}
+            res = (best, extra)
+    try:
+        if len(_EVENT_ODDS_CACHE) > _EVENT_ODDS_MAX:
+            _EVENT_ODDS_CACHE.clear()
+        _EVENT_ODDS_CACHE[eid] = (now, res)
+    except Exception:
+        pass
+    return res
 
 
 def _fetch_event_odds(eid, side_map):
