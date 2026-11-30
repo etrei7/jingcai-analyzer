@@ -321,6 +321,7 @@ def get_data():
         'value_recs': value_recs,
         'daily_report': daily_report,
         'edge_board': _edge_board_safe(analyzed),
+        'hit_board': _hit_board_safe(analyzed),
         'history_stats': history_stats,
         'stats': {
             'total_matches': len(analyzed),
@@ -558,6 +559,40 @@ def _edge_board_safe(matches, limit=8):
         return None
 
 
+def _hit_board_safe(matches, min_prob=0.65, limit=5):
+    """高命中候选榜：只按"命中概率"排序，回答"想提胜率该买哪几场"。
+
+    与 edge_board 的分工：edge_board 找的是"期望最高的边"，命中率通常很低；
+    这块找的是"命中率最高的注"，赔率必然低、期望可能为负。两者放在一起，
+    用户才知道自己是在追胜率还是在追期望，而不是被单一指标带偏。
+    """
+    try:
+        rows = []
+        for m in matches or []:
+            h = m.get('bet_hint') or {}
+            if not h.get('text'):
+                continue
+            try:
+                p = float(h.get('prob') or 0)
+                o = float(h.get('odds') or 0)
+                ev = float(h.get('ev') or 0)
+            except (TypeError, ValueError):
+                continue
+            if p < min_prob or o <= 1.01:
+                continue
+            rows.append({'match_id': m.get('match_id'),
+                         'home_team': m.get('home_team'), 'away_team': m.get('away_team'),
+                         'text': h['text'], 'odds': round(o, 2),
+                         'prob': round(p, 4), 'prob_pct': round(p * 100, 1),
+                         'ev': round(ev, 4), 'ev_pct': round(ev * 100, 1),
+                         'no_bet': bool(h.get('no_bet'))})
+        rows.sort(key=lambda r: (-r['prob'], -r['ev']))
+        return rows[:limit]
+    except Exception as e:
+        logging.warning('[API] hit_board failed: %s', e)
+        return None
+
+
 @app.route('/api/analyze', methods=['POST'])
 def analyze_data():
     data = request.get_json(silent=True) or {}
@@ -766,6 +801,7 @@ def analyze_data():
             'total_goals_recs': total_goals_recs, 'value_recs': value_recs,
             'daily_report': daily_report,
             'edge_board': _edge_board_safe(analyzed),
+            'hit_board': _hit_board_safe(analyzed),
             'history_stats': get_stats(),
             'stats': {'total_matches': len(analyzed),
                        'update_time': fetch_ts, 'source': source,
@@ -869,6 +905,7 @@ def analyze_data():
         'value_recs': value_recs,
         'daily_report': daily_report,
         'edge_board': _edge_board_safe(analyzed),
+        'hit_board': _hit_board_safe(analyzed),
         'history_stats': history_stats,
         'stats': {
             'total_matches': len(analyzed),
