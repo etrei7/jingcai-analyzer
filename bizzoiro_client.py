@@ -379,6 +379,27 @@ def _save_enrich_events_disk(lst):
         logger.warning('[Bzzoiro] 富化列表落盘失败: %s', e)
 
 
+def enrich_state():
+    """富化缓存状态（排查"富化 0 场"用）：内存条数、磁盘文件与条数、是否已尝试恢复。"""
+    st = {'mem_len': len(_enrich_events_cache['list']),
+          'mem_age_sec': (round(time.time() - _enrich_events_cache['ts'], 1)
+                          if _enrich_events_cache['ts'] else None),
+          'disk_loaded': _enrich_disk_loaded,
+          'refreshing': _enrich_refreshing}
+    try:
+        path = _enrich_events_path()
+        st['disk_path'] = path
+        st['disk_exists'] = os.path.exists(path)
+        if st['disk_exists']:
+            with open(path, 'r', encoding='utf-8') as fh:
+                data = json.load(fh)
+            st['disk_len'] = len(data.get('list') or [])
+            st['disk_age_sec'] = round(time.time() - float(data.get('ts') or 0), 1)
+    except Exception as e:
+        st['disk_error'] = str(e)[:120]
+    return st
+
+
 def _refresh_enrich_events_async(limit=40):
     """后台刷新富化用赛事列表（不阻塞请求）。"""
     global _enrich_refreshing
