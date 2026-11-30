@@ -328,6 +328,55 @@ _ENRICH_TTL = 600  # 富化用赛事列表缓存 10 分钟（前端每 30s 轮�
 
 
 _enrich_refreshing = False
+_enrich_disk_loaded = False
+_ENRICH_DISK_TTL = 3 * 3600  # 磁盘缓存最多用 3 小时（跨 worker 冷启动用）
+
+
+def _enrich_events_path():
+    """富化赛事列表的落盘路径（instance/bz_events.json）。
+
+    PA 免费版会频繁回收 worker，进程内缓存一冷，"富化 0 场"就会周期性出现。
+    把列表落盘后，冷启动可以直接读到上一次的结果，再后台刷新。
+    """
+    try:
+        from flask import current_app
+        return os.path.join(current_app.instance_path, 'bz_events.json')
+    except Exception:
+        root = os.path.dirname(os.path.abspath(__file__))
+        return os.path.join(root, 'instance', 'bz_events.json')
+
+
+def _load_enrich_events_disk():
+    """从磁盘恢复富化赛事列表（只做一次），过期则不用。"""
+    global _enrich_disk_loaded
+    if _enrich_disk_loaded:
+        return
+    _enrich_disk_loaded = True
+    try:
+        path = _enrich_events_path()
+        if not os.path.exists(path):
+            return
+        with open(path, 'r', encoding='utf-8') as fh:
+            data = json.load(fh)
+        lst = data.get('list') or []
+        ts = float(data.get('ts') or 0)
+        if lst and (time.time() - ts) < _ENRICH_DISK_TTL:
+            with _enrich_events_lock:
+                if not _enrich_events_cache['list']:
+                    _enrich_events_cache['list'] = lst
+                    _enrich_events_cache['ts'] = ts
+            logger.info('[Bzzoiro] 富化赛事列表从磁盘恢复 %d 条', len(lst))
+    except Exception as e:
+        logger.warning('[Bzzoiro] 富化列表磁盘恢复失败: %s', e)
+
+
+def _save_enrich_events_disk(lst):
+    try:
+        import atomic_json
+        atomic_json.dump(_enrich_events_path(), {'ts': time.time(), 'list': lst},
+                         ensure_ascii=False)
+    except Exception as e:
+        logger.warning('[Bzzoiro] 富化列表落盘失败: %s', e)
 
 
 def _refresh_enrich_events_async(limit=40):
@@ -346,6 +395,7 @@ def _refresh_enrich_events_async(limit=40):
                 with _enrich_events_lock:
                     _enrich_events_cache['list'] = lst
                     _enrich_events_cache['ts'] = time.time()
+                _save_enrich_events_disk(lst)
         except Exception as e:
             logger.warning('[Bzzoiro] enrich events refresh failed: %s', e)
         finally:
@@ -363,6 +413,13 @@ def _cached_bz_events(limit=40):
         cached = _enrich_events_cache['list']
         fresh = bool(cached) and (time.time() - _enrich_events_cache['ts']) < _ENRICH_TTL
         if fresh:
+            return cached
+    _load_enrich_events_disk()
+    with _enrich_events_lock:
+        cached = _enrich_events_cache['list']
+        if cached:
+            # 磁盘恢复的旧值：先返回它，再由下面的后台刷新更新
+            _refresh_enrich_events_async(limit)
             return cached
     _refresh_enrich_events_async(limit)
     return cached or []
