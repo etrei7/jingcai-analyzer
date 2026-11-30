@@ -837,6 +837,13 @@ def fetch_intl_odds_for_matches(matches, max_matches=6):
             continue
         records, tried, param_used = _fetch_event_odds(eid, _SIDE)
         done += 1
+        try:
+            _INTL_DEBUG[eid] = {'tried': tried, 'param': param_used,
+                                'raw': len(records or []), 'kept': bool(records)}
+            while len(_INTL_DEBUG) > _INTL_DEBUG_MAX:
+                _INTL_DEBUG.pop(next(iter(_INTL_DEBUG)))
+        except Exception:
+            pass
         if not records:
             logger.info('[Bzzoiro] 事件 %s 无可用国际赔率（尝试 %s）', eid, tried)
             continue
@@ -939,6 +946,19 @@ _EVENT_ID_KEYS = ('match', 'match_id', 'matchId', 'event', 'event_id', 'eventId'
 # /odds/ 的场次过滤参数名：文档写 match，但实测该名会被忽略（返回全量最近 50 条）。
 # 逐个试，命中即用；把实际生效的参数名写进 meta，便于以后排查。
 _ODDS_PARAM_NAMES = ('match', 'event', 'match_id', 'fixture')
+
+# 最近几次取数的诊断信息（eid → 尝试记录）。挂到 /health，便于线上判断
+# 「到底哪个参数名才真的按场次过滤」，不打印任何密钥。
+_INTL_DEBUG = {}
+_INTL_DEBUG_MAX = 8
+
+
+def intl_debug():
+    """返回最近几次国际赔率取数的尝试记录（供 /health 诊断用）。"""
+    try:
+        return {k: dict(v) for k, v in list(_INTL_DEBUG.items())[-_INTL_DEBUG_MAX:]}
+    except Exception:
+        return {}
 
 
 def _implied_sum(best):
