@@ -120,8 +120,16 @@ def _record_match_plays(bt, m, mid, jingcai=False, include_estimated=True, exist
         if _opts:
             pick1x2, odds1x2 = min(_opts, key=lambda x: x[1])
     if pick1x2 and odds1x2 and odds1x2 > 0:
-        bt.record_prediction(mid, '1X2', pick1x2,
-                             round(bt.implied_prob(odds1x2) * conf, 4), odds1x2,
+        # 存"模型概率"而不是 implied*conf：后者是"赔率隐含概率乘一个人工系数"，
+        # 既不是模型输出也不是市场概率，拿它做概率分档回测只会得到假结论。
+        _mp = (m.get('model') or {}).get('probs') or {}
+        _pmp = _mp.get({'H': 'home', 'D': 'draw', 'A': 'away'}.get(pick1x2))
+        try:
+            _pmp = float(_pmp)
+        except (TypeError, ValueError):
+            _pmp = None
+        _pred_p = _pmp if (_pmp and 0.0 < _pmp < 1.0) else round(bt.implied_prob(odds1x2) * conf, 4)
+        bt.record_prediction(mid, '1X2', pick1x2, _pred_p, odds1x2,
                              model_name='jingcai-value', confidence=conf,
                              home_team=home, away_team=away,
                              jingcai=jingcai, existing_keys=existing_keys,
