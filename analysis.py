@@ -1625,7 +1625,93 @@ def analyze_matches(matches, standings=None, predictions=None):
             for m in matches]
 
 
-def generate_parlay_recommendations(matches):
+GATE_MIN_PROB = 0.65   # A 方案：只推命中率≥65% 的注
+GATE_MIN_EV = 0.0      # A 方案：且期望不能为负（负期望的高命中率是稳定亏损）
+
+
+def _gate_legs(matches):
+    """把每场"该怎么买"的结论变成可下注的腿，并过滤掉不合格的。
+
+    只收 bet_hint 存在、非 no_bet、概率≥65%、期望≥0 的场次。
+    这条闸门的道理：竞彩热门端抽水最重，命中率高不等于能赚钱，
+    两件事必须同时满足才推。
+    """
+    legs = []
+    for m in (matches or []):
+        if m.get('started') or m.get('overpriced') or m.get('seg_bad'):
+            continue
+        h = m.get('bet_hint') or {}
+        if not h.get('text') or h.get('no_bet'):
+            continue
+        try:
+            p = float(h.get('prob') or 0)
+            o = float(h.get('odds') or 0)
+            ev_ = float(h.get('ev') or 0)
+        except (TypeError, ValueError):
+            continue
+        if o <= 1.01 or p < GATE_MIN_PROB or ev_ < GATE_MIN_EV:
+            continue
+        legs.append({'match': m, 'option': h.get('label') or h.get('text'),
+                     'odds': o, 'prob': p, 'ev': ev_,
+                     'market': h.get('market') or '', 'hint': h})
+    legs.sort(key=lambda x: -x['prob'])
+    return legs
+
+
+def generate_gated_parlays(matches):
+    """A 方案串关：两条腿都必须过双闸门，按联合命中率排序。
+
+    串关的期望是各腿相乘，一条腿负期望就整条为负——所以闸门放在腿上，
+    而不是放在组合上（组合 EV 为正但单腿为负是抽水错觉）。
+    """
+    legs = _gate_legs(matches)
+    recs = []
+    if len(legs) >= 2:
+        cands = []
+        for i in range(len(legs)):
+            for j in range(i + 1, len(legs)):
+                a, b = legs[i], legs[j]
+                if str(a['match'].get('match_id')) == str(b['match'].get('match_id')):
+                    continue
+                cp = a['prob'] * b['prob']
+                co = round(a['odds'] * b['odds'], 2)
+                cev = cp * co - 1.0
+                if cev <= 0:
+                    continue
+                cands.append((cp, cev, co, a, b))
+        cands.sort(key=lambda t: (-t[0], -t[1]))
+        for cp, cev, co, a, b in cands[:3]:
+            recs.append({
+                'name': f"双闸门2串1-{a['match'].get('match_id')}+{b['match'].get('match_id')}",
+                'plan_type': '双闸门2串1',
+                'combo_odds': co,
+                'risk_level': '低风险' if cp >= 0.45 else '中风险',
+                'logic': f"两腿都满足「命中≥{int(GATE_MIN_PROB*100)}% 且期望≥0」，联合命中 {cp*100:.1f}%",
+                'matches_detail': [_make_rec_detail(a), _make_rec_detail(b)],
+                'combined_prob': round(cp, 4), 'combined_ev': round(cev, 4),
+                'expected_return': (f"命中 {cp*100:.1f}% · 期望 {cev*100:+.1f}% · "
+                                    f"投2元返 {round(co*2, 2)}元"),
+            })
+    if len(legs) >= 3:
+        top = legs[:3]
+        cp = top[0]['prob'] * top[1]['prob'] * top[2]['prob']
+        co = round(top[0]['odds'] * top[1]['odds'] * top[2]['odds'], 2)
+        cev = cp * co - 1.0
+        if cev > 0:
+            recs.append({
+                'name': '双闸门3串1-' + '+'.join(str(t['match'].get('match_id')) for t in top),
+                'plan_type': '双闸门3串1',
+                'combo_odds': co, 'risk_level': '中风险',
+                'logic': f"三腿都过双闸门，联合命中 {cp*100:.1f}%",
+                'matches_detail': [_make_rec_detail(t) for t in top],
+                'combined_prob': round(cp, 4), 'combined_ev': round(cev, 4),
+                'expected_return': (f"命中 {cp*100:.1f}% · 期望 {cev*100:+.1f}% · "
+                                    f"投2元返 {round(co*2, 2)}元"),
+            })
+    return recs
+
+
+def _parlay_plans_legacy(matches):
     # 已开赛的场次不能再投注，直接从推荐中剔除
     matches = [m for m in (matches or []) if not m.get('started')]
     recommendations = []
@@ -1824,6 +1910,15 @@ def generate_parlay_recommendations(matches):
     return recommendations
 
 
+def generate_parlay_recommendations(matches):
+    """对外入口：A 方案双闸门串关（旧的四种方案见 _parlay_plans_legacy，仅留作对照）。"""
+    try:
+        return generate_gated_parlays(matches)
+    except Exception as e:
+        logger.warning('[analysis] 双闸门串关生成失败: %s', e)
+        return []
+
+
 def generate_total_goals_recommendations(matches):
     tg_recs = []
     for m in (matches or []):
@@ -1870,6 +1965,16 @@ def generate_total_goals_recommendations(matches):
             rec['main_prob'] = _tgp.get('prob', rec['main_prob'])
         # 备选：排除主推，避免与主推重复（官方主推与模型 top3 可能不同）
         rec['alt_picks'] = [g['label'] for g in top3 if g['label'] != rec['main_pick']][:2]
+        # A 方案：总进球要进"推荐"必须同时满足「官方赔率 + 命中≥65% + 期望≥0」，
+        # 否则只作参考（历史命中 9.9%，远低于盈亏线）。
+        _tgo = float((m.get('tg_pick') or {}).get('odds') or 0)
+        _tp = float(rec.get('main_prob') or 0) / 100.0
+        rec['prob_frac'] = round(_tp, 4)
+        rec['ev'] = (round(_tp * _tgo - 1, 4) if _tgo > 1.01 else None)
+        rec['gate'] = ('pass' if (rec.get('source') == '竞彩官方' and _tgo > 1.01
+                                  and _tp >= GATE_MIN_PROB
+                                  and rec['ev'] is not None and rec['ev'] >= GATE_MIN_EV)
+                       else 'reference')
         tg_recs.append(rec)
     # 排序：确定性高（档位领先大）优先，其次超高概率；避免全是 2/3 球刷屏
     tg_recs.sort(key=lambda r: (r['margin'], r['main_prob']), reverse=True)
@@ -2074,5 +2179,8 @@ def _make_rec_detail(item):
         'injury_impact': m.get('injury_impact', ''),
         'confidence_score': m.get('confidence_score', 0),
         'confidence_level': m.get('confidence_level', ''),
+        'prob': item.get('prob'),
+        'ev': item.get('ev'),
+        'bet_hint': (m.get('bet_hint') or {}).get('text', ''),
         'intl_edge': _intl_edge_for(m, item.get('option', '')),
     }
