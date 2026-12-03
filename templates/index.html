@@ -453,7 +453,8 @@ img,svg,table{max-width:100%}
 .cmp-head{display:flex;align-items:center;gap:6px;padding:6px 8px;background:var(--card-stripe);font-size:0.72rem;font-weight:700}
 .cmp-head #cmpTitle{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .cmp-refresh{font-size:0.62rem;color:var(--text-muted);font-weight:600}
-.cmp-close{border:0;background:transparent;font-size:1rem;line-height:1;color:var(--text-muted);cursor:pointer;padding:0 2px}
+.cmp-close{border:0;background:transparent;font-size:1rem;line-height:1;color:var(--text-muted);cursor:pointer;padding:0 2px;min-width:44px;min-height:44px;display:inline-flex;align-items:center;justify-content:center;margin:-6px -4px -6px 0;border-radius:8px}
+.cmp-close:hover{color:var(--text)}
 .cmp-body{padding:6px 8px;font-size:0.68rem}
 .cmp-row{display:grid;grid-template-columns:1.4fr 1fr 1fr 1fr;gap:4px;padding:3px 0;border-bottom:1px dashed var(--border-light)}
 .cmp-row:last-child{border-bottom:0}
@@ -466,6 +467,11 @@ img,svg,table{max-width:100%}
 .cmp-edge .pos{color:#047857}
 .cmp-edge .neg{color:#b91c1c}
 .cmp-note{padding:0 8px 6px;font-size:0.6rem;color:var(--text-muted);line-height:1.4}
+/* ≤360px：来源名独占一行，三个赔率仍并排，避免四列被挤成竖排单字 */
+@media(max-width:360px){
+  .cmp-row{grid-template-columns:repeat(3,minmax(0,1fr));row-gap:2px}
+  .cmp-row>span:first-child{grid-column:1/-1;text-align:left;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+}
 .parlay-item{background:var(--card-stripe);border-radius:9px;padding:8px 10px;margin-bottom:5px;display:flex;justify-content:space-between;align-items:center;font-size:0.74rem}
 .parlay-item .info{flex:1;min-width:0}
 .parlay-item .match-teams-small{font-weight:700;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
@@ -694,13 +700,18 @@ img,svg,table{max-width:100%}
   .dim-grid{grid-template-columns:repeat(2,minmax(0,1fr))}
 }
 
-/* ===== 响应式：电脑（≥1200px）三列 + 居中限宽 ===== */
+/* ===== 响应式：电脑（≥1200px）：右侧串关面板 306px，内容区留 308px；1200–1366 仍两列 ===== */
 @media(min-width:1200px){
   .main-container{max-width:1280px}
   .content-area{margin-right:308px}
   .parlay-panel{width:286px}
-  .rec-grid{grid-template-columns:repeat(3,minmax(0,1fr))}
+  /* 1200–1366 三列时每列仅约 300px，中文方案名/赛事行换行过多，先保持两列 */
+  .rec-grid{grid-template-columns:repeat(2,minmax(0,1fr))}
   .dim-grid{grid-template-columns:repeat(3,minmax(0,1fr))}
+}
+/* ≥1367px 才恢复三列（此区间 1200–1366 已由上一段锁成两列） */
+@media(min-width:1367px){
+  .rec-grid{grid-template-columns:repeat(3,minmax(0,1fr))}
 }
 
 /* ===== 口径徽章：玩法 / 赔率真假 / 信心依据（全部沿用现有配色变量） ===== */
@@ -721,8 +732,8 @@ img,svg,table{max-width:100%}
 .link-btn:hover{filter:brightness(1.05)}
 .bt-note.warn{color:var(--amber-text);background:var(--amber-soft);border:1px solid var(--amber-border);border-radius:8px;padding:8px 10px}
 
-/* ===== 窄屏表格改卡片堆叠（不横向滚动） ===== */
-@media(max-width:640px){
+/* ===== 窄屏表格改卡片堆叠（不横向滚动）：平板 768/820 也走卡片，断点抬到 900px ===== */
+@media(max-width:900px){
   .m-table thead{display:none}
   .m-table,.m-table tbody,.m-table tr,.m-table td{display:block;width:100%;box-sizing:border-box}
   .m-table tr{border:1px solid var(--border-light);border-radius:10px;padding:8px 10px;margin-bottom:8px;background:var(--card-bg)}
@@ -822,7 +833,7 @@ img,svg,table{max-width:100%}
     <div class="hit-board" id="hitBoard" style="display:none">
       <div class="hb-head">
         <span class="hb-title">高命中候选</span>
-        <span class="hb-sub">只按命中概率排序，赔率必然低；与 Edge 榜相反，这里不保证期望为正</span>
+        <span class="hb-sub">只按命中概率排序，赔率必然低，与 Edge 榜相反 ｜ 命中优先不等于正期望，点开卡片可看期望</span>
       </div>
       <div class="hb-list" id="hitBoardList"></div>
       <div class="hb-foot" id="hitBoardNote"></div>
@@ -938,7 +949,7 @@ img,svg,table{max-width:100%}
     <div class="cmp-head">
       <span id="cmpTitle">国际赔率对比</span>
       <span class="cmp-refresh" id="cmpAgo"></span>
-      <button class="cmp-close" onclick="closeCompare()" title="关闭">&times;</button>
+      <button class="cmp-close" type="button" aria-label="关闭国际赔率对比" onclick="closeCompare()" title="关闭">&times;</button>
     </div>
     <div class="cmp-body" id="cmpBody"></div>
     <div class="cmp-note" id="cmpNote"></div>
@@ -1215,9 +1226,10 @@ function playTag(play){
   return play ? '<span class="ok-tag play">玩法：' + esc(play) + '</span>' : '';
 }
 // 后端方案名里的口语化叫法统一成中性术语（只改展示，不改数据）
+// 「高信心」→「双闸门」、「稳胆」→「稳健」：与首屏闸门口径一致，避免营销味措辞
 function nicePlanType(t){
   if(!t) return '';
-  return String(t).replace(/稳胆/g, '稳健').replace(/高信心/g, '信心等级为高');
+  return String(t).replace(/高信心/g, '双闸门').replace(/稳胆/g, '稳健');
 }
 // 卡片上「玩法 / 赔率真假 / 信心等级依据」三要素行
 function renderMarketBasis(m){
@@ -1475,7 +1487,9 @@ function hitPicksInline(m) {
     tips.push(nm + ' ' + p.label + ' @' + p.odds + ' 命中 ' + Math.round((p.prob || 0) * 100) + '% 期望 '
       + ((p.ev || 0) * 100).toFixed(1) + '%' + (p.hit_note ? '（' + p.hit_note + '）' : ''));
   }
-  return ' <span class="pb-hit" title="' + esc(tips.join('\n')) + '">命中：' + esc(parts.join(' · ')) + '</span>';
+  // 手机端长按徽章时，第一行先给出「命中≠正期望」的提示（展示层文案，不改数据）
+  var hint = '命中优先不等于正期望，点开卡片可看期望';
+  return ' <span class="pb-hit" title="' + esc(hint + '\n' + tips.join('\n')) + '">命中：' + esc(parts.join(' · ')) + '</span>';
 }
 
 // 胜负方向后面的括弧：根据盘口告诉用户"具体怎么买"
@@ -2304,12 +2318,16 @@ function renderCompare(d){
   var now=new Date();
   document.getElementById('cmpAgo').textContent=('0'+now.getHours()).slice(-2)+':'+('0'+now.getMinutes()).slice(-2);
   var rows=['<div class="cmp-row hdr"><span>来源</span><span class="num">主胜</span><span class="num">平</span><span class="num">客胜</span></div>'];
-  rows.push('<div class="cmp-row jc"><span>竞彩官方</span><span class="num">'+_cmpNum(jc.home)+'</span><span class="num">'+_cmpNum(jc.draw)+'</span><span class="num">'+_cmpNum(jc.away)+'</span></div>');
+  // 每行带 title：手机端长按可看完整三项赔率，不必横向数格子
+  function cmpTitle(name, a, b, c){
+    return ' title="' + esc(name + ' 主 ' + _cmpNum(a) + ' / 平 ' + _cmpNum(b) + ' / 客 ' + _cmpNum(c)) + '"';
+  }
+  rows.push('<div class="cmp-row jc"' + cmpTitle('竞彩官方', jc.home, jc.draw, jc.away) + '><span>竞彩官方</span><span class="num">'+_cmpNum(jc.home)+'</span><span class="num">'+_cmpNum(jc.draw)+'</span><span class="num">'+_cmpNum(jc.away)+'</span></div>');
   (intl.bookmakers||[]).forEach(function(b){
-    rows.push('<div class="cmp-row"><span>'+esc(b.name||'国际')+'</span><span class="num">'+_cmpNum(b.home)+'</span><span class="num">'+_cmpNum(b.draw)+'</span><span class="num">'+_cmpNum(b.away)+'</span></div>');
+    rows.push('<div class="cmp-row"' + cmpTitle(b.name || '国际', b.home, b.draw, b.away) + '><span>'+esc(b.name||'国际')+'</span><span class="num">'+_cmpNum(b.home)+'</span><span class="num">'+_cmpNum(b.draw)+'</span><span class="num">'+_cmpNum(b.away)+'</span></div>');
   });
   if(fair.home){
-    rows.push('<div class="cmp-row fair"><span>去水公平价</span><span class="num">'+_cmpNum(fair.home)+'</span><span class="num">'+_cmpNum(fair.draw)+'</span><span class="num">'+_cmpNum(fair.away)+'</span></div>');
+    rows.push('<div class="cmp-row fair"' + cmpTitle('去水公平价', fair.home, fair.draw, fair.away) + '><span>去水公平价</span><span class="num">'+_cmpNum(fair.home)+'</span><span class="num">'+_cmpNum(fair.draw)+'</span><span class="num">'+_cmpNum(fair.away)+'</span></div>');
   }
   var edgeHtml='';
   if(edges && (edges.home!==null||edges.draw!==null||edges.away!==null)){
