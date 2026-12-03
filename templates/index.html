@@ -2322,11 +2322,16 @@ function renderCompare(d){
   }
   document.getElementById('cmpBody').innerHTML=rows.join('')+edgeHtml;
   var note=document.getElementById('cmpNote');
+  var ov=d.overround||{};
+  var ovTxt='';
+  if(ov.jingcai!==null&&ov.jingcai!==undefined&&ov.intl!==null&&ov.intl!==undefined){
+    ovTxt=' · 抽水 竞彩 '+ov.jingcai+'% / 国际 '+ov.intl+'%'+(ov.diff_pp!==null?'（差 '+ov.diff_pp+'pp）':'');
+  }
   if(!intl.available){
-    note.textContent='这场暂时没有国际盘（上游只覆盖部分赛事），下面只有竞彩报价。';
+    note.textContent='这场暂时没有国际盘（上游只覆盖部分赛事），下面只有竞彩报价。'+ovTxt;
   }else{
     var n=intl.count||0;
-    note.textContent='国际盘 '+n+' 家来源 · 隐含和 '+(intl.implied_sum?(Math.round(intl.implied_sum*1000)/1000):'—')+' · 正数表示竞彩给得比公平价高（相对有肉），负数表示买贵了';
+    note.textContent='国际盘 '+n+' 家来源 · 隐含和 '+(intl.implied_sum?(Math.round(intl.implied_sum*1000)/1000):'—')+ovTxt+' · 正数表示竞彩给得比公平价高（相对有肉），负数表示买贵了';
   }
 }
 
