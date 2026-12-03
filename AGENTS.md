@@ -290,3 +290,48 @@ $env:PORT='5057'; $env:DATABASE_URL='sqlite:///<workspace>/tmp_test.db'   # 用�
 - 正常情况 `/api/analyze` 应在 3~6 秒返回（`enrich.sec` 同理）；20s 预算只是兜底，
   一旦看到 `timed_out: true` 且 `matched: 0`，先查 `_enrich_disk_loaded` 与锁，而不是怀疑数据源。
 - `/health` 同时给 `bzzoiro`（历史拼写）与 `bizzoiro` 两个字段，探测体含 `base_url/key_len/code/error`。
+
+## 双机协作与发布纪律（2026-12-03）
+
+背景：两台电脑都直接向 GitHub `main` 推送，`AGENTS.md` 与 `templates/index.html` 已被互相覆盖过多次
+（「模型验证分两级」那条规则就丢过一次）。`release_push.py --apply` 是 GitHub Contents API 逐文件 PUT，
+**PUT 不带冲突校验**：远端文件在这期间被别人改过，会被静默覆盖。以下为硬约束。
+
+### 1. 推送前必须先跑 preflight
+
+脚本在工作区目录 `C:\Users\HP\Documents\deepseek-harness\default-workspace\preflight_push.py`：
+
+```
+python preflight_push.py --files app.py,analysis.py,AGENTS.md
+```
+
+- 它先 GET 远端 contents 取 sha 与内容，再算本地 blob sha（`sha1('blob %d\0' + data)`）比对。
+- 表头固定为 `file / remote_sha / local_sha / state`，`state` 取 `ok | conflict | new`。
+- 退出码：`0` 可推；`1` 无 `GITHUB_TOKEN`（只做只读比对）或限流/网络错误；`2` 检测到远端有他人改动。
+- 退出码非 0 **不得**继续 `release_push.py --apply`。`--force` 只在确认"远端那次改动就是我自己在另一台机器上推的"
+  之后使用，并在提交说明里写清原因；不确定就停下来问。
+
+### 2. 冲突处理：谁改的模块谁负责合并
+
+- 检测到冲突时，由**改动该文件/模块的人**负责把两边改动合并进同一份文件，按函数/段落逐块合，双方的改动都不能被整段丢弃。
+- **禁止整文件覆盖**：不允许用"我本地这份比较新"为由直接 PUT 整个文件；也不允许 `git checkout --ours/--theirs` 式的一刀切。
+- 合并后本地跑 `tools/selfcheck.py`（5 项全 OK）再重跑 preflight，直到 `state` 全部 `ok`。
+- 公共文件（`AGENTS.md`、`templates/index.html`、`app.py`）冲突时优先保留双方新增条目，只对真正矛盾的同一行做取舍。
+
+### 3. AGENTS.md 只允许追加，不允许重写
+
+- 新规则一律**追加到文件末尾**（按日期起节），不重排、不删减、不"顺手整理"他人写下的条目。
+- 需要修正旧条目时，新增一条注明「修正某日某条」，保留原文，让历史可追溯。
+- 这条同样适用于 `docs/AUDIT-*.md`：审计文档只增不改。
+
+### 4. 模型验证分两级（此前被覆盖丢失，此处补回）
+
+模型验证分两级：`MODEL_EVAL`（时间切分，单次 80/20，写 `instance/model_eval.json`）与
+`MODEL_WF`（滚动起点 4 折，写 `instance/model_wf.json`）。改了 `model_core.py` 的训练或评分逻辑后
+**两者都要重跑**，且 `model_wf.json` 的 `robust` 必须为 `true` 才算通过；
+基线一律用**每场所在联赛的基率**，不用全局基率（否则结论虚高）。
+
+### 5. PythonAnywhere 侧
+
+`pa_upload.py --reload` 是整文件覆盖上传，同样先过 preflight（至少对 `app.py`、`analysis.py` 跑一遍），
+避免把刚被合并掉的旧版本又推回线上。
