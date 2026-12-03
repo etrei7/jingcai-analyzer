@@ -11,15 +11,41 @@ logger = logging.getLogger(__name__)
 
 # 全局缓存
 _cache = {}
-_lock = threading.Lock()
-# 是否有线程正在重建缓存（防止并发重复构建）
-_building = False
+# 单飞用「时间租约」而不是 threading.Lock：PA 用 fork 起 worker，模块级锁一旦在
+# 父进程/导入期被持有，子进程会继承一个"永远上锁"的互斥量（bizzoiro_client 的
+# 富化死锁就是这么来的）。租约是纯数据，fork 后最多多构建一次，不会永久阻塞。
+_build_lease_until = 0.0
+_BUILD_LEASE = 45.0
 # 国际赔率缓存（后台线程拉取，避免阻塞主 payload 构建）
 _intl_cache = {}
-_intl_lock = threading.Lock()
 _intl_pending = False
+_intl_lease_until = 0.0
+_INTL_LEASE = 120.0
 # 默认缓存有效期（秒）；竞彩官方赔率更新较快，适中TTL避免频繁重建
 _CACHE_TTL = 180
+
+
+def _claim(which):
+    """抢占一次构建租约；返回 True 表示该由本请求/本线程构建。"""
+    global _build_lease_until, _intl_lease_until
+    t = time.monotonic()
+    if which == 'build':
+        if _build_lease_until and t < _build_lease_until:
+            return False
+        _build_lease_until = t + _BUILD_LEASE
+        return True
+    if _intl_lease_until and t < _intl_lease_until:
+        return False
+    _intl_lease_until = t + _INTL_LEASE
+    return True
+
+
+def _release(which):
+    global _build_lease_until, _intl_lease_until
+    if which == 'build':
+        _build_lease_until = 0.0
+    else:
+        _intl_lease_until = 0.0
 
 
 def match_event_id(m):
@@ -36,10 +62,9 @@ def _refresh_intl_async(matches):
     """后台线程拉取国际博彩公司赔率；完成后注入当前已缓存的 payload。
     不阻塞主构建（主构建超时会降级为模拟数据，代价太大）。"""
     global _intl_pending
-    with _intl_lock:
-        if _intl_pending:
-            return
-        _intl_pending = True
+    if not _claim('intl'):
+        return
+    _intl_pending = True
 
     def work():
         global _intl_pending
@@ -47,34 +72,32 @@ def _refresh_intl_async(matches):
             from bizzoiro_client import fetch_intl_odds_for_matches
             res = fetch_intl_odds_for_matches(matches, max_matches=8)
             if res:
-                with _intl_lock:
-                    _intl_cache.update(res)
-                    if len(_intl_cache) > 400:
-                        for _k in list(_intl_cache.keys())[:len(_intl_cache) - 400]:
-                            _intl_cache.pop(_k, None)
-                with _lock:
-                    cached = _cache.get('data')
-                    if cached and cached.get('payload'):
-                        try:
-                            from analysis import recompute_sharp_after_intl
-                        except Exception:
-                            recompute_sharp_after_intl = None
-                        for m in cached['payload'].get('matches', []):
-                            eid = match_event_id(m)
-                            if eid in res:
-                                m['intl_odds'] = res[eid]
-                                if res[eid].get('movement'):
-                                    m['odds_movement'] = res[eid]['movement']
-                                # 国际盘是后补的，锐盘价值必须跟着重算，
-                                # 否则页面有国际盘、价值面板却说「没有基准」。
-                                if recompute_sharp_after_intl:
-                                    recompute_sharp_after_intl(m, res[eid])
+                _intl_cache.update(res)
+                if len(_intl_cache) > 400:
+                    for _k in list(_intl_cache.keys())[:len(_intl_cache) - 400]:
+                        _intl_cache.pop(_k, None)
+                cached = _cache.get('data')
+                if cached and cached.get('payload'):
+                    try:
+                        from analysis import recompute_sharp_after_intl
+                    except Exception:
+                        recompute_sharp_after_intl = None
+                    for m in cached['payload'].get('matches', []):
+                        eid = match_event_id(m)
+                        if eid in res:
+                            m['intl_odds'] = res[eid]
+                            if res[eid].get('movement'):
+                                m['odds_movement'] = res[eid]['movement']
+                            # 国际盘是后补的，锐盘价值必须跟着重算，
+                            # 否则页面有国际盘、价值面板却说「没有基准」。
+                            if recompute_sharp_after_intl:
+                                recompute_sharp_after_intl(m, res[eid])
                 logger.info('[cache] 国际赔率后台更新 %d 场', len(res))
         except Exception as e:
             logger.warning('[cache] 国际赔率后台失败: %s', e)
         finally:
-            with _intl_lock:
-                _intl_pending = False
+            _intl_pending = False
+            _release('intl')
 
     threading.Thread(target=work, daemon=True).start()
 
@@ -158,13 +181,12 @@ def _build_payload():
 
     # 国际盘口对比：先从后台缓存注入（避免阻塞），再触发后台刷新
     try:
-        with _intl_lock:
-            for m in matches:
-                eid = match_event_id(m)
-                if eid in _intl_cache:
-                    m['intl_odds'] = _intl_cache[eid]
-                    if _intl_cache[eid].get('movement'):
-                        m['odds_movement'] = _intl_cache[eid]['movement']
+        for m in matches:
+            eid = match_event_id(m)
+            if eid in _intl_cache:
+                m['intl_odds'] = _intl_cache[eid]
+                if _intl_cache[eid].get('movement'):
+                    m['odds_movement'] = _intl_cache[eid]['movement']
         _refresh_intl_async(matches)
     except Exception as e:
         logger.warning('[cache] 国际赔率注入失败: %s', e)
@@ -270,33 +292,43 @@ def _is_fallback(payload):
 
 def get_data(force=False, ttl=None):
     """读取缓存数据；缓存过期或 force 时重建。
-    同一时刻只允许一个构建：已有构建进行时，其余请求复用旧缓存，避免单 worker 并发重建。"""
-    global _building
+
+    同一时刻只允许一个构建：用时间租约抢占（`_claim('build')`），拿不到租约时
+    有旧缓存就复用旧的、没有就短等一会儿（最多 3 秒），绝不让第二个请求也去
+    打外部 API —— 单 worker 上双构建会把两个请求一起拖死。
+    """
     ttl = ttl if ttl is not None else _CACHE_TTL
-    with _lock:
-        cached = _cache.get('data')
-        if cached and (now() - cached['ts']) < ttl and not force:
-            logger.info('[cache] 命中缓存 age=%.1fs', now() - cached['ts'])
-            return cached['payload']
-        if _building and cached:
+    cached = _cache.get('data')
+    if cached and (now() - cached['ts']) < ttl and not force:
+        logger.info('[cache] 命中缓存 age=%.1fs', now() - cached['ts'])
+        return cached['payload']
+
+    if not _claim('build'):
+        if cached:
             logger.info('[cache] 构建进行中，复用旧缓存')
             return cached['payload']
-        _building = True
-    # 锁释放重建（避免长时间占锁）；带超时保护，防止外部 API 慢导致请求卡死
+        # 冷启动且别人正在建：等一下，避免同一个访问高峰把外部 API 打爆
+        for _ in range(6):
+            time.sleep(0.5)
+            c = _cache.get('data')
+            if c:
+                logger.info('[cache] 等待后拿到别人构建的缓存')
+                return c['payload']
+        logger.warning('[cache] 等待超时，本次请求自行构建')
+
     logger.info('[cache] 重建数据（冷启动/过期）')
     try:
         payload = _build_payload_with_timeout()
     finally:
-        with _lock:
-            _building = False
-    with _lock:
-        cached = _cache.get('data')
-        # 本次构建降级为模拟数据、但存在较新的真实缓存 → 沿用旧缓存，避免展示假数据
-        if (_is_fallback(payload) and cached and not _is_fallback(cached['payload'])
-                and (now() - cached['ts']) < 1800):
-            logger.warning('[cache] 构建降级，沿用 %.0fs 前的真实缓存', now() - cached['ts'])
-            return cached['payload']
-        _cache['data'] = {'ts': now(), 'payload': payload}
+        _release('build')
+
+    cached = _cache.get('data')
+    # 本次构建降级为模拟数据、但存在较新的真实缓存 → 沿用旧缓存，避免展示假数据
+    if (_is_fallback(payload) and cached and not _is_fallback(cached['payload'])
+            and (now() - cached['ts']) < 1800):
+        logger.warning('[cache] 构建降级，沿用 %.0fs 前的真实缓存', now() - cached['ts'])
+        return cached['payload']
+    _cache['data'] = {'ts': now(), 'payload': payload}
     return payload
 
 
