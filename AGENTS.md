@@ -335,3 +335,22 @@ python preflight_push.py --files app.py,analysis.py,AGENTS.md
 
 `pa_upload.py --reload` 是整文件覆盖上传，同样先过 preflight（至少对 `app.py`、`analysis.py` 跑一遍），
 避免把刚被合并掉的旧版本又推回线上。
+
+
+## 资金曲线 / CLV / 写接口鉴权（2026-12-03 追加）
+
+- 新增 `equity.py`（资金曲线与回撤）与 `clv.py`（收盘价对比），分别由
+  `GET /api/equity`、`GET /api/clv` 暴露；历史战绩页在「玩法专业评估」上方渲染
+  「资金曲线与收盘价（CLV）」一栏，数据缺失时如实说明缺什么，不用 0 冒充结果。
+- 口径：`equity` 只统计 `jingcai=True` 且非估算、outcome in (win, lose) 的注单；
+  `summary.max_drawdown_pct` 是逐注真回撤，`points[].drawdown_pct` 是按日收盘回撤，
+  前者一定不小于后者，别把两个数混着比。
+- `clv` 需要「下注时赔率 + 临场收盘赔率」成对存在，覆盖率低时 `available` 可能为
+  False 并给 `reason`，这是诚实降级，不要为了好看去估算收盘价。
+- `POST /api/backtest/run` 现在是**写接口**：必须配置环境变量 `BT_RUN_TOKEN`，
+  请求带 `X-Admin-Token`（或 `?token=`）且匹配才执行；未配置时一律 403（fail-closed）。
+  不要在代码里写默认令牌。
+- `bt_bets` 新增 `model_version` / `model_weight` 两列，`_migrate_bt_bets()` 会自动补列；
+  旧记录留空归入「未标注」，不参与按版本的优劣比较。
+- 回归：`tools/test_equity_clv.py`（venv 解释器跑）覆盖空库、两日曲线、估算/非竞彩
+  噪声排除、版本过滤、period 过滤与 CLV 缺价降级；跑完退出码必须为 0。
