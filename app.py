@@ -1125,6 +1125,16 @@ def odds_compare():
             edges[k] = round((jc[k] / fair[k] - 1.0) * 100, 1)
         else:
             edges[k] = None
+    # 抽水对比：竞彩 vs 国际（差得越多，说明"杀"的空间越大）
+    jc_inv = 0.0
+    for k in ('home', 'draw', 'away'):
+        if jc.get(k):
+            jc_inv += 1.0 / jc[k]
+    overround = {
+        'jingcai': round((jc_inv - 1.0) * 100, 1) if jc_inv > 0 else None,
+        'intl': round((inv - 1.0) * 100, 1) if inv > 0 else None,
+        'diff_pp': round((jc_inv - inv) * 100, 1) if (jc_inv > 0 and inv > 0) else None,
+    }
     return jsonify({
         'success': True,
         'match': {'match_id': m.get('match_id'), 'home_team': m.get('home_team'),
@@ -1134,7 +1144,7 @@ def odds_compare():
         'intl': {'available': bool(books), 'count': len(books), 'bookmakers': books,
                  'best': best, 'implied_sum': (intl.get('meta') or {}).get('implied_sum'),
                  'filter': (intl.get('meta') or {}).get('filter')},
-        'fair': fair, 'edges': edges,
+        'fair': fair, 'edges': edges, 'overround': overround,
         'note': ('国际盘来自 Bzzoiro 事件详情（单一口径的共识价）；'
                  '要同时列 7~8 家博彩公司需要再接一个多公司数据源'),
     })
