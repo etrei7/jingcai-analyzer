@@ -655,8 +655,9 @@ def _skellam_prob(diff, lam1, lam2):
     return prob
 
 
-def _team_confidence_10(form_str=None, rank=None, xgd=None,
+def _team_confidence_10(form_str=None, rank=None, gd=None,
                         odds_ratio=None, injuries_count=0, unavailable_count=0):
+    """gd = 赛季净胜球（进球-失球，来自 standings 的 goals_diff/xgd 字段），不是 xG。"""
     breakdown = {'状态': 0.0, '历史交手': 0.0, '伤病': 0.0, '首发轮换': 0.0}
     reasons = {'状态': '', '历史交手': '', '伤病': '', '首发轮换': ''}
 
@@ -679,9 +680,9 @@ def _team_confidence_10(form_str=None, rank=None, xgd=None,
 
     if rank and rank <= 3: form_score += 0.5; reasons['状态'] += ', 排名前3(+0.5)'
     elif rank and rank <= 6: form_score += 0.2; reasons['状态'] += ', 排名前6(+0.2)'
-    if xgd:
-        if xgd > 5: form_score += 0.2; reasons['状态'] += ', xGD优势'
-        elif xgd < -5: form_score -= 0.2; reasons['状态'] += ', xGD劣势'
+    if gd:
+        if gd > 5: form_score += 0.2; reasons['状态'] += ', 净胜球优势'
+        elif gd < -5: form_score -= 0.2; reasons['状态'] += ', 净胜球劣势'
     breakdown['状态'] = round(max(0, min(3, form_score)), 1)
 
     # 2. 历史交手 (0-2分): 隐含胜率越高, H2H越占优
@@ -716,11 +717,15 @@ def _format_string(forms):
 
 
 def _fundamental_pick(home_rank, away_rank, home_form, away_form,
-                      home_pts, away_pts, home_xgd, away_xgd,
+                      home_pts, away_pts, home_gd, away_gd,
                       home_gf, away_gf, home_ga, away_ga, home_played, away_played,
                       h_inj, a_inj, h_home=None, a_away=None):
-    """基于基本面（排名/状态/进球差/xG差/伤病/积分）输出独立于赔率的倾向。
-    返回 {'pick': 'H'/'D'/'A' 或 None(数据不足), 'score': 强度0-1, 'signals': {}}
+    """基于基本面（排名/状态/赛季净胜球/伤病/积分）输出独立于赔率的倾向。
+
+    home_gd/away_gd 是**赛季净胜球**（goals_diff），不是 xG：早期字段名沿用了
+    xgd，但数据源传入的始终是 goals_diff。净胜球只给弱信号（≤0.15），避免
+    把"赛季净胜球"当成"真实攻防实力"重复计价。
+    返回 {'pick': 'H'/'D'/'A' 或 None(数据不足/完全均衡), 'score': 强度0-1, 'signals': {}}
     仅当有足够基本面数据时有效；杯赛/无积分榜场次返回 None（交由赔率决定）。
     """
     signals = {}
@@ -759,15 +764,15 @@ def _fundamental_pick(home_rank, away_rank, home_form, away_form,
         elif abs(score_diff) >= 1:
             sig = '主' if score_diff > 0 else '客'
             signals['form'] = (sig, 0.2)
-    # 4. xG 差（进攻端）
-    if home_xgd is not None and away_xgd is not None:
-        xgd_diff = home_xgd - away_xgd
-        if abs(xgd_diff) >= 1.5:
-            sig = '主' if xgd_diff > 0 else '客'
-            signals['xg'] = (sig, 0.4)
-        elif abs(xgd_diff) >= 0.5:
-            sig = '主' if xgd_diff > 0 else '客'
-            signals['xg'] = (sig, 0.2)
+    # 4. 赛季净胜球差（进球-失球；数据源是 goals_diff，并非 xG）
+    if home_gd is not None and away_gd is not None:
+        gd_diff = home_gd - away_gd
+        if abs(gd_diff) >= 1.5:
+            sig = '主' if gd_diff > 0 else '客'
+            signals['gd'] = (sig, 0.15)
+        elif abs(gd_diff) >= 0.5:
+            sig = '主' if gd_diff > 0 else '客'
+            signals['gd'] = (sig, 0.1)
     # 5. 伤病差
     inj_diff = (a_inj or 0) - (h_inj or 0)  # >0 客队伤停多→利主
     if abs(inj_diff) >= 2:
@@ -780,12 +785,17 @@ def _fundamental_pick(home_rank, away_rank, home_form, away_form,
     tally = {'主': 0.0, '客': 0.0}
     for sig, w in signals.values():
         tally[sig] += w
-    # 主场加成（默认主队有主场优势）
-    tally['主'] += 0.15
+    # 不再给主队固定 +0.15：净胜球/状态信号本身不区分主客场，凭空加主场优势
+    # 会把"客队净胜球略好"的场次硬掰成主队。完全均衡时明确返回 None。
     total = tally['主'] + tally['客']
     if total <= 0:
         return {'pick': None, 'score': 0.0, 'signals': {}}
-    pick = 'H' if tally['主'] >= tally['客'] else 'A' if tally['客'] > tally['主'] else 'D'
+    if tally['主'] > tally['客']:
+        pick = 'H'
+    elif tally['客'] > tally['主']:
+        pick = 'A'
+    else:
+        return {'pick': None, 'score': 0.0, 'signals': signals}
     strength = min(0.9, abs(tally['主'] - tally['客']) / total + 0.2)
     return {'pick': pick, 'score': strength, 'signals': signals}
 
@@ -886,10 +896,15 @@ def _build_h2h(match):
     return {'results': [], 'summary': '暂无交锋数据', 'available': False}
 
 
-def _compute_handicap(match, prediction=None, home_state=0.5, away_state=0.5, h_inj=0, a_inj=0, h_rank=None, a_rank=None):
-    """Compute 让球 recommendation from odds + team state.
-    基于盘口隐含实力 + 球队状态/伤病修正，计算让球线与让球后各选项概率，
-    每场都给出让球推荐（含不让球 0 盘）。"""
+def _compute_handicap(match, prediction=None, home_state=0.5, away_state=0.5, h_inj=0, a_inj=0, h_rank=None, a_rank=None,
+                      lam_h=None, lam_a=None, model_fallback_reason=None):
+    """Compute 让球 recommendation.
+
+    λ 优先用独立模型（model_core，来自历史比分）的 lam_h/lam_a；模型不可用时才
+    回退到"赔率隐含实力 + 状态/伤病"的经验公式，并在返回值里标 lambda_source /
+    fallback_reason，供 result['model'] 溯源。让球线按 |λh-λa| 每 0.5 一档取整，
+    最多 ±2，不再用 1.7 这种几乎到不了的阈值。
+    """
     win_odds = match['win_odds']
     draw_odds = match['draw_odds']
     lose_odds = match['lose_odds']
@@ -909,27 +924,38 @@ def _compute_handicap(match, prediction=None, home_state=0.5, away_state=0.5, h_
         rank_diff = (a_rank - h_rank) * 0.02   # 排名差：主队排名更优则微增
         h_adj += max(-0.2, min(0.2, rank_diff))
 
-    home_exp = max(0.2, 1.15 + home_str * 1.0 + h_adj)
-    away_exp = max(0.2, 0.75 + away_str * 1.0 + a_adj)
+    # 优先使用独立模型的 λ（历史比分拟合），避免让球线继续由竞彩赔率反推。
+    # 模型不可用时才回退旧经验值，并把原因带回 result['model']。
+    def _as_lambda(v):
+        try:
+            v = float(v)
+        except (TypeError, ValueError):
+            return None
+        return v if v > 0 else None
 
-    # 选择让球线：期望净胜球（支持深盘 -2/+2）
-    # 阈值更保守：避免中强队被过度深让导致"让负"虚高、推荐自相矛盾
+    _lh, _la = _as_lambda(lam_h), _as_lambda(lam_a)
+    if _lh is not None and _la is not None:
+        home_exp, away_exp = _lh, _la
+        lambda_source = 'model'
+        fallback_reason = None
+    else:
+        home_exp = max(0.2, 1.15 + home_str * 1.0 + h_adj)
+        away_exp = max(0.2, 0.75 + away_str * 1.0 + a_adj)
+        lambda_source = 'odds_fallback'
+        fallback_reason = model_fallback_reason or 'model_core 不可用（无参数/异常），回退赔率经验λ'
+
+    # 让球线：|net| 每 0.5 一档四舍五入到整数盘，最多 ±2。
+    # net=0.49→0、0.50→-1、1.49→-1、1.50→-2；负值镜像（+1/+2）。
     net = home_exp - away_exp
-    if net >= 1.7:
-        line = -2
-        direction = '主让'
-    elif net >= 1.0:
-        line = -1
-        direction = '主让'
-    elif net <= -1.7:
-        line = +2
-        direction = '客让'
-    elif net <= -1.0:
-        line = +1
-        direction = '客让'
+    steps = int(abs(net) + 0.5)
+    steps = min(2, steps)
+    if net > 0:
+        line = -steps
+    elif net < 0:
+        line = steps
     else:
         line = 0
-        direction = '平手'
+    direction = '主让' if line < 0 else ('客让' if line > 0 else '平手')
 
     # Skellam 计算让球后胜平负概率（支持任意整数让球线，含 -2/+2 深盘）
     # 约定：line 为主队视角。line<0 主让|line|球；line>0 主受让line球；line=0 平手
@@ -949,15 +975,13 @@ def _compute_handicap(match, prediction=None, home_state=0.5, away_state=0.5, h_
 
     ph, pd, pl = _probs_for_line(line)
 
-    # pick 逻辑修正：不应选"让负/让胜"作为推荐（那是受让方/让球方输的意思）。
-    # 只有当让胜概率足够（真实可投注价值）才推让胜/让平/让负中的合理方向。
-    # 让球线过深(让负虚高)时降级：主队让1球而让负概率最高 ⇒ 说明不该让那么深。
-    if line != 0 and ( (direction == '主让' and pl > ph and pl > pd) or
-                       (direction == '客让' and ph > pl and ph > pd) ):
-        # 深让导致受让方概率虚高：回退到平手盘，避免矛盾建议
-        line = 0
-        direction = '平手'
-        ph, pd, pl = _probs_for_line(0)
+    # 深盘不再回退平手盘：-2 时"让负"概率最高是正常的（受让方覆盖），
+    # 保留真实线并让 pick 指向概率最高的一侧；仅在理由里说明，避免把线改回 0。
+    hcp_note = ''
+    if line != 0 and direction == '主让' and pl > ph and pl > pd:
+        hcp_note = '深盘下让负概率最高：首选是受让方覆盖，不建议让胜'
+    elif line != 0 and direction == '客让' and ph > pl and ph > pd:
+        hcp_note = '深盘下让胜概率最高：首选是受让方覆盖，不建议让负'
 
     # 保险上下限，避免概率趋零时赔率虚高（如 1/0.03≈33）或趋一时赔率过低
     def _safe_odds(p):
@@ -980,11 +1004,17 @@ def _compute_handicap(match, prediction=None, home_state=0.5, away_state=0.5, h_
 
     # 推荐理由
     reasons = []
+    if lambda_source == 'model':
+        reasons.append(f'模型λ {home_exp:.2f}/{away_exp:.2f}')
+    else:
+        reasons.append('赔率经验λ（模型不可用）')
     reasons.append(f'盘口隐含实力 {direction}' if line != 0 else '盘口判断双方实力接近')
     if h_inj or a_inj:
         reasons.append(f'伤停主{h_inj}人/客{a_inj}人')
     if home_state > 0.62 or away_state > 0.62:
         reasons.append('状态占优')
+    if hcp_note:
+        reasons.append(hcp_note)
     reasons.append(f'让胜概率{round(ph*100)}%/让平{round(pd*100)}%/让负{round(pl*100)}%')
     reason_str = '，'.join(reasons)
 
@@ -1000,6 +1030,10 @@ def _compute_handicap(match, prediction=None, home_state=0.5, away_state=0.5, h_
                      'odds2': pick_odds2, 'side2': pick_side2[0] if pick_side2 else None},
         'hcp_reason': reason_str,
         'hcp_net': round(net, 2),
+        'hcp_note': hcp_note,
+        'lambda_source': lambda_source,
+        'fallback_reason': fallback_reason,
+        'lambdas': {'home': round(home_exp, 3), 'away': round(away_exp, 3)},
     }
 
 
@@ -1341,8 +1375,9 @@ def analyze_single_match(match, standings=None, prediction=None):
     away_form = match.get('away_form', '')
     home_pts = None
     away_pts = None
-    home_xgd = None
-    away_xgd = None
+    # 赛季净胜球（进球-失球）。历史字段名沿用 xgd，但数据源是 goals_diff，不是 xG。
+    home_gd = None
+    away_gd = None
     home_gf = home_ga = home_played = None
     away_gf = away_ga = away_played = None
     # API-Football 注入的基本面兜底（_afb_home/_afb_away，含积分/净胜球/主客场）
@@ -1350,13 +1385,13 @@ def analyze_single_match(match, standings=None, prediction=None):
     _afb_a = match.get('_afb_away') or {}
     if _afb_h:
         home_pts = home_pts or _afb_h.get('points')
-        home_xgd = home_xgd if home_xgd is not None else _afb_h.get('goals_diff')
+        home_gd = home_gd if home_gd is not None else _afb_h.get('goals_diff')
         home_gf = home_gf or _afb_h.get('home_goals_for') or _afb_h.get('goals_for')
         home_ga = home_ga or _afb_h.get('home_goals_against')
         home_played = home_played or _afb_h.get('played')
     if _afb_a:
         away_pts = away_pts or _afb_a.get('points')
-        away_xgd = away_xgd if away_xgd is not None else _afb_a.get('goals_diff')
+        away_gd = away_gd if away_gd is not None else _afb_a.get('goals_diff')
         away_gf = away_gf or _afb_a.get('away_goals_for') or _afb_a.get('goals_for')
         away_ga = away_ga or _afb_a.get('away_goals_against')
         away_played = away_played or _afb_a.get('played')
@@ -1372,13 +1407,13 @@ def analyze_single_match(match, standings=None, prediction=None):
                 home_rank = hi.get('position')
                 home_form = hi.get('form', '') or home_form
                 home_pts = hi.get('pts')
-                home_xgd = hi.get('xgd')
+                home_gd = hi.get('xgd')      # standings 字段名是 xgd，值仍是净胜球
                 home_gf, home_ga, home_played = hi.get('gf'), hi.get('ga'), hi.get('played')
             if ai and ai.get('position') is not None:
                 away_rank = ai.get('position')
                 away_form = ai.get('form', '') or away_form
                 away_pts = ai.get('pts')
-                away_xgd = ai.get('xgd')
+                away_gd = ai.get('xgd')
                 away_gf, away_ga, away_played = ai.get('gf'), ai.get('ga'), ai.get('played')
 
     # 5. 球队信心 10分制
@@ -1389,18 +1424,18 @@ def analyze_single_match(match, standings=None, prediction=None):
     h_unavailable = len(match.get('injuries', {}).get('home', []))
     a_unavailable = len(match.get('injuries', {}).get('away', []))
 
-    home_conf_result = _team_confidence_10(home_form, home_rank, home_xgd, home_odds_ratio, h_inj, h_unavailable)
-    away_conf_result = _team_confidence_10(away_form, away_rank, away_xgd, away_odds_ratio, a_inj, a_unavailable)
+    home_conf_result = _team_confidence_10(home_form, home_rank, home_gd, home_odds_ratio, h_inj, h_unavailable)
+    away_conf_result = _team_confidence_10(away_form, away_rank, away_gd, away_odds_ratio, a_inj, a_unavailable)
     home_confidence = home_conf_result['score']
     away_confidence = away_conf_result['score']
     home_breakdown = home_conf_result['breakdown']
     away_breakdown = away_conf_result['breakdown']
 
     # 4.5 基本面倾向与赔率倾向交叉验证（提升命中率的关键）
-    # 基于排名/状态/积分/xG/伤病独立的博弈倾向，与市场赔率倾向比对。
+    # 基于排名/状态/积分/赛季净胜球/伤病独立的博弈倾向，与市场赔率倾向比对。
     fund = _fundamental_pick(
         home_rank, away_rank, home_form, away_form,
-        home_pts, away_pts, home_xgd, away_xgd,
+        home_pts, away_pts, home_gd, away_gd,
         home_gf, away_gf, home_ga, away_ga, home_played, away_played,
         h_inj, a_inj
     )
@@ -1548,9 +1583,17 @@ def analyze_single_match(match, standings=None, prediction=None):
     over25_prob = tg['over25_prob']
     top3_goals = tg['top3_goals']
 
-    # 7. 让球分析（结合球队状态/伤病/排名）
+    # 7. 让球分析（λ 优先取独立模型；模型不可用才回退赔率经验值）
+    _hcp_lh = (_mc or {}).get('lam_h')
+    _hcp_la = (_mc or {}).get('lam_a')
+    _hcp_fallback_reason = None
+    if not (_hcp_lh and _hcp_la):
+        _hcp_fallback_reason = ('model_core 不可用（无参数/异常），回退赔率经验λ'
+                                if not _mc else 'model_core 返回的 λ 缺失，回退赔率经验λ')
     handicap = _compute_handicap(match, prediction, home_confidence / 10.0, away_confidence / 10.0,
-                                 h_inj, a_inj, home_rank, away_rank)
+                                 h_inj, a_inj, home_rank, away_rank,
+                                 lam_h=_hcp_lh, lam_a=_hcp_la,
+                                 model_fallback_reason=_hcp_fallback_reason)
 
     # 7.1 官方让球数据优先：竞彩官方 hhad 真实让球盘口与赔率
     official_line = match.get('official_hcp_line')
@@ -1586,6 +1629,10 @@ def analyze_single_match(match, standings=None, prediction=None):
                 'hcp_pick': hcp_pick,
                 'hcp_reason': f'官方让球盘口 {olabel}，官方赔率反推让胜{round(hcp_pick["prob"],1)}%概率',
                 'hcp_net': 0,
+                # 官方盘覆盖推荐线，但保留模型 λ 溯源，便于复盘"模型 vs 官方盘"偏差
+                'lambda_source': handicap.get('lambda_source'),
+                'fallback_reason': handicap.get('fallback_reason'),
+                'lambdas': handicap.get('lambdas'),
             }
 
     # 7.5 球队身价估算（基于联赛等级+排名+赔率强度）
@@ -1669,8 +1716,11 @@ def analyze_single_match(match, standings=None, prediction=None):
     result['fund_strength'] = result_extra.get('fund_strength', 0.0)
     result['home_reasons'] = home_conf_result.get('reasons', {})
     result['away_reasons'] = away_conf_result.get('reasons', {})
-    result['home_xgd'] = home_xgd
-    result['away_xgd'] = away_xgd
+    # 历史字段名保留给前端；值实际是赛季净胜球（goals_diff），不是 xG
+    result['home_xgd'] = home_gd
+    result['away_xgd'] = away_gd
+    result['home_gd'] = home_gd
+    result['away_gd'] = away_gd
     result['predicted_option'] = predicted_option
     # 模型溯源：让前端/复盘能看到这场是模型算的还是赔率兜底，以及参数版本与训练截止日
     result['model'] = {
@@ -1683,6 +1733,10 @@ def analyze_single_match(match, standings=None, prediction=None):
         'probs': {'home': (_mc or {}).get('p_home'), 'draw': (_mc or {}).get('p_draw'),
                   'away': (_mc or {}).get('p_away')},
         'lambdas': {'home': (_mc or {}).get('lam_h'), 'away': (_mc or {}).get('lam_a')},
+        'fallback': bool(_hcp_fallback_reason),
+        'fallback_reason': _hcp_fallback_reason,
+        'handicap_lambda_source': ('odds_fallback' if _hcp_fallback_reason else 'model'),
+        'handicap_lambdas': handicap.get('lambdas') or {'home': _hcp_lh, 'away': _hcp_la},
         'edge': _model_edge,
         'evs': _model_evs,
         # 没有合格选项（赔率、概率、凯利分数三关都过不了）时不推荐，只展示
