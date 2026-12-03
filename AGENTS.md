@@ -354,3 +354,23 @@ python preflight_push.py --files app.py,analysis.py,AGENTS.md
   旧记录留空归入「未标注」，不参与按版本的优劣比较。
 - 回归：`tools/test_equity_clv.py`（venv 解释器跑）覆盖空库、两日曲线、估算/非竞彩
   噪声排除、版本过滤、period 过滤与 CLV 缺价降级；跑完退出码必须为 0。
+
+## HTTP 重试 / 缓存单飞 / 异步回测 / 概率分档（2026-12-03 追加）
+
+- **所有第三方 HTTP 走 `http_client.get`**：默认超时 8s、重试 2 次、指数退避（带抖动），
+  只重试网络异常与 408/425/429/5xx；4xx 立即抛 `HttpError`（配置错误要快速暴露）。
+  需要测试替换 `requests` 的模块（如 `bizzoiro_client`）要把自己的 `requests` 传进去：
+  `http_client.get(url, module=requests, ...)`，不要改成全局 Session——PA 是 fork 起
+  worker，模块级连接池/锁在 fork 后是隐患。
+- **`cache.get_data` 用时间租约做单飞**（`_claim('build')` / `_release('build')`），
+  不用 `threading.Lock`。拿不到租约：有旧缓存复用旧的，没有就最多等 3 秒再看一次。
+  改缓存逻辑时不要重新引入模块级锁。
+- **`POST /api/backtest/run` 已是异步**：立刻返回 `202 + {job_id, poll}`，任务在后台线程跑
+  （stage: pipeline → settle-history → equity），用 `GET /api/backtest/run/status?job_id=`
+  轮询，状态 `running/done/error`。同一时刻只允许一个任务（重复提交返回 409 + 已有 job_id）。
+  两个接口都受 `BT_RUN_TOKEN` 保护。
+- **`GET /api/model-calib`** 读 `instance/model_calib.json`（`MODEL_CALIB` 标志触发，
+  用线上参数做样本外分档），没有则退回 `instance/model_eval.json` 的 `calibration`。
+  不要在这个接口里现算——构建数据集要联网拉上千场比分。
+- 回归：`tools/test_http_client.py`（HTTP 重试，runtime python 跑不了 requests，用 venv）、
+  `tools/test_cache_job.py`（缓存单飞 + 异步任务 + model-calib，venv 跑）。
