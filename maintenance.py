@@ -97,6 +97,7 @@ def _consume_resettle(app):
 _MODEL_FLAG = 'MODEL_REFRESH'
 _MODEL_EVAL_FLAG = 'MODEL_EVAL'
 _MODEL_WF_FLAG = 'MODEL_WF'
+_MODEL_CALIB_FLAG = 'MODEL_CALIB'
 
 
 def _consume_model_wf(app):
@@ -157,6 +158,48 @@ def _consume_model_eval(app):
     except Exception as exc:
         logger.exception('[维护] 模型验证失败')
         _log('model eval error: %r' % (exc,))
+        return None
+
+
+def _consume_model_calib(app):
+    """instance/MODEL_CALIB 存在时，用**线上这套参数**做一次样本外概率分档。
+
+    与 MODEL_EVAL 的区别：EVAL 会重新拟合并扫超参（回答"这套思路行不行"），
+    CALIB 只评估当前线上参数（回答"线上这套概率准不准、要不要校准"）。
+    两者都要联网拉比分，所以同样只能跑在 webapp 进程里。
+    """
+    path = os.path.join(app.instance_path, _MODEL_CALIB_FLAG)
+    if not os.path.exists(path):
+        return None
+    try:
+        os.remove(path)
+    except Exception:
+        pass
+    try:
+        import json as _json
+        import model_core
+        params = model_core.load_params(app.instance_path)
+        if not params:
+            stats = {'ok': False, 'reason': '没有线上参数，先跑 MODEL_REFRESH'}
+        else:
+            records = model_core.build_dataset(days=180)
+            stats = model_core.calibration_report(records, params=params)
+            stats['params_trained_at'] = params.get('trained_at')
+            stats['params_n_matches'] = params.get('n_matches')
+        logger.info('[维护] 概率校准: %s', stats)
+        _log('model calib: %s' % (stats,))
+        with open(os.path.join(app.instance_path, 'model_calib.json'), 'w', encoding='utf-8') as fh:
+            _json.dump(stats, fh, ensure_ascii=False)
+        return stats
+    except Exception as exc:
+        logger.exception('[维护] 概率校准失败')
+        _log('model calib error: %r' % (exc,))
+        try:
+            import json as _json
+            with open(os.path.join(app.instance_path, 'model_calib.json'), 'w', encoding='utf-8') as fh:
+                _json.dump({'ok': False, 'error': repr(exc)}, fh, ensure_ascii=False)
+        except Exception:
+            pass
         return None
 
 
@@ -224,7 +267,8 @@ def maybe_run(app):
     forced = (os.path.exists(_flag_path(app))
               or os.path.exists(os.path.join(app.instance_path, _MODEL_FLAG))
               or os.path.exists(os.path.join(app.instance_path, _MODEL_EVAL_FLAG))
-              or os.path.exists(os.path.join(app.instance_path, _MODEL_WF_FLAG)))
+              or os.path.exists(os.path.join(app.instance_path, _MODEL_WF_FLAG))
+              or os.path.exists(os.path.join(app.instance_path, _MODEL_CALIB_FLAG)))
     if not _ENABLED:
         return False
     if _INTERVAL_HOURS <= 0 and not forced:
