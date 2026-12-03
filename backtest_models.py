@@ -6,6 +6,7 @@
 不修改、不删除原有数据表。
 """
 from datetime import datetime
+from sqlalchemy import case, func, or_
 from models import db
 
 
@@ -112,6 +113,13 @@ class BtBet(db.Model):
     away_score = db.Column(db.Integer, nullable=True)
     home_score_ht = db.Column(db.Integer, nullable=True)
     away_score_ht = db.Column(db.Integer, nullable=True)
+    # 模型版本标识（如 'v2.3-sharp'）：用于「按模型版本对比命中率/ROI」。
+    # 旧数据为空 → 在版本榜里归入「未标注」，不参与版本对比（否则会把
+    # 历史遗留数据当成某个「版本」，得出错误的版本优劣结论）。
+    model_version = db.Column(db.String(32), nullable=True)
+    # 该注单在推荐组合里的权重（0~1）：串关腿权重 / 价值盘凯利占比，
+    # 供以后做「加权命中率」复盘（平权统计会让一注 5% 和一注 1% 权重相同）。
+    model_weight = db.Column(db.Float, nullable=True)
 
 
 class BtBacktestSummary(db.Model):
@@ -155,3 +163,75 @@ class BtParlay(db.Model):
     earliest_time = db.Column(db.String(10), nullable=True)
     created_at = db.Column(db.String(25), nullable=True)
     settled_at = db.Column(db.String(25), nullable=True)
+
+
+def record_version_counts():
+    """按 model_version 聚合注单数 / 命中率 / ROI（只读，供「模型版本对比」页面）。
+
+    口径与 backtest.compute_summary 对齐，保证版本榜和战绩面板对得上：
+    - 只算竞彩官方场次（jingcai=True）；
+    - 只算真实赔率（estimated 不为真）；
+    - 命中率 = wins / (wins + losses)，void 不计入分母；
+    - ROI = 已决注单盈亏 / 已决注单本金（只算 win/lose 的本金）；
+    - 未标注版本（NULL 或空串）不进 versions，单独放进 unassigned，
+      避免把历史遗留数据当成某个「版本」参与比较。
+    - bets 是该版本全部注单（含待结算），settled 才是已决注单数。
+
+    返回：
+      {'versions': [{'model_version', 'bets', 'settled', 'wins', 'losses',
+                     'hit_rate', 'stake', 'pnl', 'roi'}],
+       'unassigned': int, 'total_bets': int}
+    """
+    decided = ('win', 'lose')
+    rows = db.session.query(
+        BtBet.model_version.label('mv'),
+        func.count(BtBet.id).label('bets'),
+        func.sum(case((BtBet.outcome.in_(decided), 1), else_=0)).label('settled'),
+        func.sum(case((BtBet.outcome == 'win', 1), else_=0)).label('wins'),
+        func.sum(case((BtBet.outcome == 'lose', 1), else_=0)).label('losses'),
+        func.sum(case((BtBet.outcome.in_(decided), func.coalesce(BtBet.stake, 1.0)),
+                      else_=0.0)).label('stake'),
+        func.sum(case((BtBet.outcome.in_(decided), func.coalesce(BtBet.pnl, 0.0)),
+                      else_=0.0)).label('pnl'),
+    ).filter(
+        BtBet.jingcai.is_(True),
+        or_(BtBet.estimated.is_(None), BtBet.estimated.is_(False)),
+        BtBet.model_version.isnot(None),
+        BtBet.model_version != '',
+    ).group_by(BtBet.model_version).all()
+
+    versions = []
+    counted = 0
+    for mv, bets, settled, wins, losses, stake, pnl in rows:
+        wins = int(wins or 0)
+        losses = int(losses or 0)
+        settled = int(settled or 0)
+        stake = float(stake or 0.0)
+        pnl = float(pnl or 0.0)
+        bets = int(bets or 0)
+        counted += bets
+        versions.append({
+            'model_version': mv,
+            'bets': bets,
+            'settled': settled,
+            'wins': wins,
+            'losses': losses,
+            'hit_rate': round(wins / (wins + losses) * 100, 1) if (wins + losses) else 0.0,
+            'stake': round(stake, 2),
+            'pnl': round(pnl, 2),
+            'roi': round(pnl / stake * 100, 2) if stake else 0.0,
+        })
+    versions.sort(key=lambda v: (-v['bets'], str(v['model_version'])))
+
+    unassigned = db.session.query(func.count(BtBet.id)).filter(
+        BtBet.jingcai.is_(True),
+        or_(BtBet.estimated.is_(None), BtBet.estimated.is_(False)),
+        or_(BtBet.model_version.is_(None), BtBet.model_version == ''),
+    ).scalar() or 0
+
+    return {
+        'versions': versions,
+        'unassigned': int(unassigned or 0),
+        'total_bets': counted + int(unassigned or 0),
+    }
+
