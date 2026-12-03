@@ -1059,6 +1059,87 @@ def odds_movement():
         return jsonify({'success': False, 'data': {}, 'error': str(e)})
 
 
+@app.route('/api/odds-compare')
+def odds_compare():
+    """单场赔率对比：竞彩 vs 国际盘（去水公平价）。
+
+    给前端「串关面板」用——用户选中一注时，列出这场各家/各类报价，
+    以及竞彩相对公平价的偏差（正数=竞彩给高了，有肉；负数=买贵了）。
+    数据来自 /api/data 的缓存 payload，不额外打上游，所以是"准实时"（分钟级）。
+    """
+    mid = (request.args.get('match_id') or '').strip()
+    if not mid:
+        return jsonify({'success': False, 'error': 'match_id required'}), 400
+    matches = []
+    try:
+        from cache import get_data as _get_cached
+        payload = _get_cached(force=False) or {}
+        matches = payload.get('matches') or []
+    except Exception as e:
+        logging.warning('[API] odds-compare 缓存不可用: %s', e)
+    m = None
+    for x in matches:
+        if str(x.get('match_id')) == mid:
+            m = x
+            break
+    if not m:
+        return jsonify({'success': False, 'error': '该场次不在当前缓存里（可能已开赛或已过期），刷新数据后再试'}), 404
+
+    def _num(v):
+        try:
+            f = float(v)
+            return f if f > 1.0 else 0.0
+        except (TypeError, ValueError):
+            return 0.0
+
+    jc = {'home': _num(m.get('win_odds')), 'draw': _num(m.get('draw_odds')), 'away': _num(m.get('lose_odds'))}
+    hcp = {'line': m.get('official_hcp_line') or m.get('hhad_goal_line'),
+           'home': _num(m.get('official_hcp_win') or m.get('hhad_win')),
+           'draw': _num(m.get('official_hcp_draw') or m.get('hhad_draw')),
+           'away': _num(m.get('official_hcp_lose') or m.get('hhad_lose'))}
+    intl = m.get('intl_odds') or {}
+    best = intl.get('best') or {}
+    books = []
+    for b in (intl.get('bookmakers') or []):
+        try:
+            books.append({'name': b.get('name') or b.get('code') or '未知',
+                          'home': _num((b.get('home') or {}).get('odds')),
+                          'draw': _num((b.get('draw') or {}).get('odds')),
+                          'away': _num((b.get('away') or {}).get('odds'))})
+        except Exception:
+            continue
+    fair = {'home': 0.0, 'draw': 0.0, 'away': 0.0}
+    inv = 0.0
+    for k in ('home', 'draw', 'away'):
+        v = _num(best.get(k))
+        if v > 1.0:
+            inv += 1.0 / v
+    if inv > 0:
+        for k in ('home', 'draw', 'away'):
+            v = _num(best.get(k))
+            if v > 1.0:
+                fair[k] = round(1.0 / ((1.0 / v) / inv), 2)
+    edges = {}
+    for k in ('home', 'draw', 'away'):
+        if jc.get(k) and fair.get(k):
+            edges[k] = round((jc[k] / fair[k] - 1.0) * 100, 1)
+        else:
+            edges[k] = None
+    return jsonify({
+        'success': True,
+        'match': {'match_id': m.get('match_id'), 'home_team': m.get('home_team'),
+                  'away_team': m.get('away_team'), 'league': m.get('league'),
+                  'match_time': m.get('match_time'), 'bz_event_id': m.get('bz_event_id')},
+        'jingcai': jc, 'hcp': hcp,
+        'intl': {'available': bool(books), 'count': len(books), 'bookmakers': books,
+                 'best': best, 'implied_sum': (intl.get('meta') or {}).get('implied_sum'),
+                 'filter': (intl.get('meta') or {}).get('filter')},
+        'fair': fair, 'edges': edges,
+        'note': ('国际盘来自 Bzzoiro 事件详情（单一口径的共识价）；'
+                 '要同时列 7~8 家博彩公司需要再接一个多公司数据源'),
+    })
+
+
 @app.route('/api/db-check')
 def db_check():
     """诊断接口：输出回测表行数。默认关闭（避免泄露数据库路径），
