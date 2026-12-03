@@ -133,6 +133,79 @@ def main():
         # 样本不足的赔率区间不注入命中率
         seg = edge_board._segment_for(6.5)
         check('同类场次样本不足则不注入', seg is None, seg)
+
+        # ---- 队名归一：Bzzoiro 英文/中英混排名 -> 统一中文名 ----
+        n1 = _match('006', 1.85, 3.60, 4.40, (58.0, 24.0, 18.0))
+        n1['home_team'] = '云达不来梅'
+        n1['away_team'] = "Borussia M'gladbach"
+        b8 = edge_board.build_board([n1])
+        r8 = b8['rows'][0] if b8['rows'] else {}
+        check('英文队名转中文（门兴）',
+              r8.get('away_team') == '门兴格拉德巴赫', r8.get('away_team'))
+        check('已中文队名原样保留',
+              r8.get('home_team') == '云达不来梅', r8.get('home_team'))
+        check('可解析场次不标 name_unresolved',
+              r8.get('name_unresolved') is False, r8)
+        check('队名原名保留在 original 字段',
+              r8.get('away_team_original') == "Borussia M'gladbach",
+              r8.get('away_team_original'))
+
+        # 带俱乐部后缀/特殊字母的英文名也要能归一
+        n2 = _match('007', 1.85, 3.60, 4.40, (58.0, 24.0, 18.0))
+        n2['home_team'] = 'Sønderjyske Fodbold'
+        n2['away_team'] = '布隆德比'
+        b9 = edge_board.build_board([n2])
+        r9 = b9['rows'][0] if b9['rows'] else {}
+        check('去 Fodbold 后缀后转中文',
+              r9.get('home_team') == '桑德捷斯基', r9.get('home_team'))
+        check('另一侧中文名不受影响',
+              r9.get('away_team') == '布隆德比', r9.get('away_team'))
+
+        # 中文库没有的队名：保留原名并显式标未解析
+        n3 = _match('008', 1.85, 3.60, 4.40, (58.0, 24.0, 18.0))
+        n3['home_team'] = '1. FC Nürnberg'
+        n3['away_team'] = '布隆德比'
+        b10 = edge_board.build_board([n3])
+        r10 = b10['rows'][0] if b10['rows'] else {}
+        check('无法转换时保留 Bzzoiro 原名',
+              r10.get('home_team') == '1. FC Nürnberg', r10.get('home_team'))
+        check('无法转换时标 name_unresolved',
+              r10.get('name_unresolved') is True, r10)
+        check('仅未解析一侧置位',
+              r10.get('home_name_unresolved') is True
+              and r10.get('away_name_unresolved') is False, r10)
+
+        # ---- 异常拦截：与 daily_report 同阈值 ----
+        # 复现线上 41.6pp / +169.7%：EV = 67.4% × 4.0 - 1 = +169.6%，
+        # 概率差约 45.3pp（未到 50pp），必须靠 EV 闸拦住
+        evm = _match('009', 4.00, 3.40, 1.70, (67.4, 20.0, 12.6))
+        b11 = edge_board.build_board([evm])
+        r11 = b11['rows'][0] if b11['rows'] else {}
+        check('EV>100% 判异常且不可下注', r11.get('actionable') is False, r11)
+        check('EV 异常写入 blocked_reasons',
+              any('EV' in x and '异常' in x for x in r11.get('blocked_reasons', [])),
+              r11.get('blocked_reasons'))
+        check('EV 异常行带 anomaly 标记', r11.get('anomaly') is True, r11)
+        check('EV 异常原因带具体数值',
+              any('169' in x for x in r11.get('blocked_reasons', [])),
+              r11.get('blocked_reasons'))
+
+        # 模型 95% vs 市场约 32%，分歧约 63pp，必须判异常
+        divm = _match('010', 3.00, 3.40, 2.40, (95.0, 3.0, 2.0))
+        b12 = edge_board.build_board([divm])
+        r12 = b12['rows'][0] if b12['rows'] else {}
+        check('分歧≥50pp 判异常且不可下注', r12.get('actionable') is False, r12)
+        check('分歧过大写入 blocked_reasons',
+              any('分歧' in x for x in r12.get('blocked_reasons', [])),
+              r12.get('blocked_reasons'))
+        check('summary 透出异常计数与阈值',
+              b12['summary'].get('anomaly') == 1
+              and b12['summary'].get('anomaly_edge_pp') == edge_board.ANOMALY_EDGE_PP,
+              b12['summary'])
+
+        # 正常项不能被异常逻辑误伤
+        check('正常项仍可下注且不标异常',
+              r.get('actionable') is True and r.get('anomaly') is False, r)
     finally:
         calibration.get_calibration = _real_get
 
