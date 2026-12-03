@@ -71,6 +71,9 @@ a{text-decoration:none;color:inherit}
 .link-btn{background:none;border:none;color:var(--primary-dark);font-size:0.76rem;font-weight:700;cursor:pointer;padding:8px 10px;border-radius:8px;touch-action:manipulation}
 .link-btn:hover{background:var(--btn-bg)}
 .dr-retry{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-top:12px}
+/* 空仓结论提示：今日没有通过闸门的推荐时显示，纯展示文案，不参与任何计算 */
+.dr-empty-pos{display:flex;gap:8px;align-items:flex-start;font-size:0.74rem;line-height:1.65;color:var(--text);background:var(--primary-soft);border:1px solid var(--primary-border);border-left:3px solid var(--primary);border-radius:10px;padding:9px 12px;margin:8px 0}
+.dr-empty-pos b{color:var(--primary-dark);white-space:nowrap}
 @media(max-width:480px){.link-btn{min-height:44px}}
 @media(min-width:481px) and (max-width:900px){
   .header{padding:8px 12px}
@@ -96,6 +99,12 @@ a{text-decoration:none;color:inherit}
   .dr-text{font-size:0.78rem;padding:10px 11px}
   .dr-note{font-size:0.74rem}
   #glossTip{max-width:calc(100vw - 24px)}
+}
+/* 极窄屏（≤360px，如 320/360 安卓机）：统计卡由两列改单列，避免数字被压成两行 */
+@media(max-width:360px){
+  .dr-stats{grid-template-columns:1fr;gap:6px}
+  .dr-empty-pos{display:block;font-size:0.78rem}
+  .dr-empty-pos b{display:block;margin-bottom:2px}
 }
 @media(min-width:1200px){
   .dr-card{padding:20px 22px}
@@ -159,6 +168,11 @@ var coldRetryDone = false;   // 首屏后补刷一次，消除国际盘/价值�
 function esc(s){
   if(s==null) return '';
   return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');
+}
+// 展示层口径：后端方案名里的「稳胆 / 高信心2串1」统一成「稳健 / 双闸门2串1」，与首页一致
+function nicePlanText(t){
+  if(!t) return '';
+  return String(t).replace(/高信心2串1/g,'双闸门2串1').replace(/稳胆/g,'稳健');
 }
 function toggleTheme(){
   var html=document.documentElement;
@@ -287,12 +301,19 @@ function renderEmpty(msg){
   }
   var meta = document.getElementById('drMeta'); if(meta) meta.textContent = msg;
 }
+// 空仓判定：纯展示用——后端文本里出现「recommendations: 0」或「空仓」即视为今日没有推荐；
+// 不改任何计算，也不新增接口，只用于切换一句明确的解释文案。
+function isEmptyPosition(rep){
+  if(!rep) return false;
+  var t = String(rep.text || '') + ' ' + String((rep.headline || []).join(' '));
+  return /recommendations\s*[:：]\s*0/i.test(t) || t.indexOf('空仓') >= 0;
+}
 function renderDailyReport(rep, stats){
   var c=document.getElementById('dailyReport');
   if(!rep||!rep.total){ renderEmpty('今日暂无竞彩官方开售场次'); return; }
   var cnt=rep.counts||{};
   document.getElementById('drMeta').textContent = (rep.date||'')+' 更新 '+(rep.updated||'')+' ｜ '+(rep.source||'竞彩官方')+' ｜ 共 '+rep.total+' 场';
-  window._dailyText = rep.text || '';
+  window._dailyText = nicePlanText(rep.text || '');
   var h='<div class="dr-card">';
   h+='<div class="dr-stats">'
    + '<div class="dr-stat"><div class="num">'+(cnt.high||0)+'/'+(cnt.mid||0)+'/'+(cnt.low||0)+'</div><div class="lab">信心等级 高/中/低</div></div>'
@@ -302,6 +323,9 @@ function renderDailyReport(rep, stats){
    + '<div class="dr-stat"><div class="num" style="color:var(--low)">'+((rep.avoid||[]).length)+'</div><div class="lab">建议回避</div></div>'
    + '</div>';
   if(rep.headline && rep.headline.length) h+='<div class="dr-note">'+rep.headline.map(esc).join('<br>')+'</div>';
+  if(isEmptyPosition(rep)){
+    h+='<div class="dr-empty-pos"><b>今日空仓</b><span>今日没有通过闸门的推荐，空仓也是一种结论：不勉强凑单，比为了"有推荐"而下注更符合长期期望。</span></div>';
+  }
   if(rep.text){
     h+='<div class="dr-sec">分析总结 <span class="dr-badge">模型输出</span></div>';
     h+='<pre class="dr-text" id="drText"></pre>';
@@ -312,7 +336,7 @@ function renderDailyReport(rep, stats){
   h+='<div class="dr-why" style="margin-top:12px">判断口径：信心等级只分 高/中/低；命中率请结合'+tip('sample','样本 n')+'与'+tip('moe','抽样误差')+'一起看，并与'+tip('breakeven','盈亏线')+'比较；是否长期有效应看'+tip('roi','ROI（投入回报率）')+'。<br>以上为模型输出与历史统计，仅供参考，不构成投注建议。</div>';
   h+='</div>';
   c.innerHTML=h;
-  var pre=document.getElementById('drText'); if(pre) pre.textContent = rep.text || '';
+  var pre=document.getElementById('drText'); if(pre) pre.textContent = nicePlanText(rep.text || '');
 }
 
 function copyReport(){
