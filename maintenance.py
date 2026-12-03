@@ -245,6 +245,7 @@ def _work(app):
         with app.app_context():
             _consume_model_wf(app)
             _consume_model_eval(app)
+            _consume_model_calib(app)
             _consume_model_refresh(app)
             _consume_resettle(app)
             from data_pipeline import settle_finished
