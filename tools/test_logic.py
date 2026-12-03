@@ -266,6 +266,48 @@ def main():
     check('HIT 榜单用 hit_picks', len(board) >= 1 and board[0]['market'] == '1X2', board[:1])
     check('HIT 负期望标 no_bet', all(r['no_bet'] for r in board if r['ev'] < 0), board[:1])
 
+    print('[12] 让球λ来自模型 / 净胜球口径')
+    def _hc(lam_h=None, lam_a=None):
+        return an._compute_handicap({'win_odds': 2.0, 'draw_odds': 3.3, 'lose_odds': 3.5},
+                                    None, 0.5, 0.5, 0, 0, None, None,
+                                    lam_h=lam_h, lam_a=lam_a)
+    h_model = _hc(2.4, 0.5)
+    check('模型λ驱动让球线到 -2', h_model['handicap_line'] == -2, h_model)
+    check('模型λ被原样使用', abs(h_model['lambdas']['home'] - 2.4) < 1e-9
+          and abs(h_model['lambdas']['away'] - 0.5) < 1e-9, h_model.get('lambdas'))
+    check('模型λ来源标记', h_model['lambda_source'] == 'model' and h_model['fallback_reason'] is None)
+    # 0.5 一档边界：1.49→-1、1.50→-2、-1.50→+2、0.49→0
+    check('net 1.49 落 -1', _hc(2.0, 0.51)['handicap_line'] == -1)
+    check('net 1.50 落 -2', _hc(2.0, 0.50)['handicap_line'] == -2)
+    check('net -1.50 落 +2', _hc(0.50, 2.0)['handicap_line'] == 2)
+    check('net 0.49 落 0', _hc(1.0, 0.51)['handicap_line'] == 0)
+    h_fb = _hc()
+    check('无模型λ→回退并带原因', h_fb['lambda_source'] == 'odds_fallback'
+          and bool(h_fb['fallback_reason']) and h_fb['lambdas']['home'] > 0, h_fb.get('fallback_reason'))
+    # result['model'] 必须能溯源：模型不可用时 fallback=true + 原因
+    try:
+        import model_core
+        _orig_pm = model_core.predict_match
+        model_core.predict_match = lambda *a, **k: None
+        r_fb = an.analyze_single_match({'match_id': 'FB1', 'home_team': 'A', 'away_team': 'B',
+                                        'league': '英超', 'win_odds': 2.0, 'draw_odds': 3.3,
+                                        'lose_odds': 3.5, 'match_time': '2026-12-03 20:00'})
+        check('result.model.fallback 标记', r_fb['model']['fallback'] is True
+              and bool(r_fb['model']['fallback_reason'])
+              and r_fb['model']['handicap_lambda_source'] == 'odds_fallback', r_fb.get('model'))
+        model_core.predict_match = _orig_pm
+    except Exception as e:
+        check('result.model.fallback 标记', False, '%s: %s' % (type(e).__name__, e))
+    # 净胜球权重 0.1-0.15，且不再凭空加主队 +0.15
+    fd = an._fundamental_pick(None, None, '', '', None, None, 8, 0,
+                              None, None, None, None, None, None, 3, 0)
+    check('净胜球信号权重≤0.15', fd['signals'].get('gd', ('', 0))[1] <= 0.15
+          and 'xg' not in fd['signals'], fd['signals'])
+    check('无主场加成：客队伤病优势应压过主队净胜球', fd['pick'] == 'A', fd)
+    conf = an._team_confidence_10('', None, 8, 0.3, 0, 0)
+    check('净胜球文案不再叫 xGD', '净胜球' in conf['reasons']['状态']
+          and 'xGD' not in conf['reasons']['状态'], conf['reasons'])
+
     print('RESULT:', 'FAIL' if FAIL else 'ALL OK')
     return 1 if FAIL else 0
 
