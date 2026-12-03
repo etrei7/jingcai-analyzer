@@ -1,6 +1,8 @@
 import logging
 import os
 import secrets
+import threading
+import uuid
 from datetime import datetime
 
 from flask import Flask, jsonify, render_template, request
@@ -34,6 +36,10 @@ if not os.environ.get('FLASK_DEBUG', '0') == '1':
         logging.warning('[安全] 使用默认 SECRET_KEY，已自动替换为随机密钥（重启后会话将失效；建议设置环境变量 SECRET_KEY）')
 
 db.init_app(app)
+
+# 异步回测任务表：{job_id: {status, stage, started_at, finished_at, result, error}}
+# 只存在进程内（PA 单 worker 足够）；重启后任务丢失是预期的——它本来就是一次性动作。
+_RUN_JOBS = {}
 
 
 @app.before_request
@@ -1326,6 +1332,33 @@ def calibration_stats():
         return jsonify({'buckets': {}, 'total': 0, 'min_n': 50, 'error': str(e)[:200]})
 
 
+@app.route('/api/model-calib')
+def model_calib():
+    """模型概率分档（样本外）：回答"模型说 60% 的时候，实际真是 60% 吗"。
+
+    数据来自维护任务写下的 instance/model_calib.json（用线上参数跑一次样本外评估），
+    没有就退回 model_eval.json 里的 calibration（那次会重新拟合+扫参）。
+    不做即时计算：构建数据集要联网拉上千场比分，页面等不起。
+    """
+    import json as _json
+    inst = app.instance_path
+    for name, key in (('model_calib.json', None), ('model_eval.json', 'calibration')):
+        path = os.path.join(inst, name)
+        if not os.path.exists(path):
+            continue
+        try:
+            with open(path, 'r', encoding='utf-8') as fh:
+                data = _json.load(fh)
+        except Exception as e:
+            logging.warning('[API] model-calib 读取 %s 失败: %s', name, e)
+            continue
+        rep = data.get(key) if key else data
+        if isinstance(rep, dict) and rep.get('ok'):
+            return jsonify({'success': True, 'source': name, 'report': rep})
+    return jsonify({'success': True, 'source': None, 'report': None,
+                    'hint': '还没有分档报告：在服务器写 instance/MODEL_CALIB 后访问一次首页即可生成'})
+
+
 @app.route('/api/ab-test')
 def ab_test():
     """A/B 对比：有资讯/有首发 vs 无（竞彩 1X2 真实推荐）的命中率与 ROI。"""
@@ -1379,36 +1412,116 @@ def backtest_run():
     暴露在公网无鉴权等于把「谁都能重置我的战绩」写进产品里。
     令牌用环境变量 BT_RUN_TOKEN 配置；未配置时拒绝执行（fail-closed），
     避免"忘了配环境变量 = 默认开放"。
+
+    2026-12-03：改为异步。整轮要跑几十秒到几分钟，而 PA 只有单 worker，
+    同步执行期间任何页面请求都排在后面等（用户看到的就是"一直在加载"）。
+    现在立刻返回 job_id，前端用 /api/backtest/run/status 轮询。
     """
-    _token = os.environ.get('BT_RUN_TOKEN', '').strip()
-    if not _token:
+    _err = _bt_run_auth()
+    if _err is not None:
+        return _err
+    running = _running_job()
+    if running:
+        return jsonify({'success': False,
+                        'error': '已有一轮回测在跑，请稍后再试',
+                        'job_id': running['job_id'],
+                        'poll': '/api/backtest/run/status?job_id=' + running['job_id']}), 409
+    job_id = uuid.uuid4().hex[:12]
+    _RUN_JOBS[job_id] = {'job_id': job_id, 'status': 'running',
+                         'stage': 'pipeline', 'started_at': _now_str(),
+                         'finished_at': None, 'result': None, 'error': None}
+    _prune_jobs()
+    threading.Thread(target=_run_job_worker, args=(job_id,), daemon=True).start()
+    return jsonify({'success': True, 'job_id': job_id, 'status': 'running',
+                    'poll': '/api/backtest/run/status?job_id=' + job_id}), 202
+
+
+@app.route('/api/backtest/run/status')
+def backtest_run_status():
+    """查询异步回测进度。仅返回状态与结果，不触发任何写操作。"""
+    _err = _bt_run_auth()
+    if _err is not None:
+        return _err
+    job = _RUN_JOBS.get((request.args.get('job_id') or '').strip())
+    if not job:
+        return jsonify({'success': False, 'error': '没有这个任务（可能已被清理）'}), 404
+    return jsonify({'success': True, 'job': dict(job)})
+
+
+def _bt_run_auth():
+    """写接口鉴权，返回 None 表示通过。"""
+    token = os.environ.get('BT_RUN_TOKEN', '').strip()
+    if not token:
         return jsonify({'success': False,
                         'error': '写接口未启用：请先在服务器设置 BT_RUN_TOKEN'}), 403
-    _given = (request.headers.get('X-Admin-Token') or
-              request.args.get('token') or '').strip()
-    if _given != _token:
+    given = (request.headers.get('X-Admin-Token') or
+             request.args.get('token') or '').strip()
+    if given != token:
         logging.warning('[API] backtest/run 拒绝：令牌不匹配')
         return jsonify({'success': False, 'error': '令牌无效'}), 403
+    return None
+
+
+def _running_job():
+    for job in _RUN_JOBS.values():
+        if job.get('status') == 'running':
+            return job
+    return None
+
+
+def _prune_jobs(max_age=3600, keep=20):
+    """清掉旧任务，避免内存里堆一辈子。"""
+    if len(_RUN_JOBS) <= keep:
+        return
+    for jid, job in list(_RUN_JOBS.items()):
+        if job.get('status') == 'running':
+            continue
+        try:
+            from datetime import datetime as _dt
+            ts = _dt.strptime(job.get('finished_at') or '', '%Y-%m-%d %H:%M:%S')
+            if (datetime.now() - ts).total_seconds() > max_age:
+                _RUN_JOBS.pop(jid, None)
+        except Exception:
+            _RUN_JOBS.pop(jid, None)
+
+
+def _now_str():
+    return datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+
+
+def _run_job_worker(job_id):
+    """后台跑整轮流水线；异常只落到 job 里，不抛到线程外。"""
+    job = _RUN_JOBS.get(job_id)
+    if job is None:
+        return
     try:
         from data_pipeline import run_full
+        job['stage'] = 'pipeline'
         res = run_full()
         try:
             from backtest import clear_summary_cache
             clear_summary_cache()
         except Exception:
             pass
-        # 顺带结算 JSON 历史预测（竞彩编号场次按队名匹配赛果）。
-        # 后台线程执行，避免外部请求拖慢/阻塞单 worker。
+        job['stage'] = 'settle-history'
         try:
-            import threading
             from scheduler import daily_settlement
-            threading.Thread(target=daily_settlement, daemon=True).start()
+            daily_settlement()
         except Exception as e:
             logging.warning('[API] history settle: %s', e)
-        return jsonify({'success': True, **res})
+        job['stage'] = 'equity'
+        try:
+            import equity
+            with app.app_context():
+                equity.curve()  # 触发一次计算，让 /api/equity 直接命中
+        except Exception as e:
+            logging.warning('[API] equity warm: %s', e)
+        job.update({'status': 'done', 'result': res, 'finished_at': _now_str()})
+        logging.info('[API] backtest job %s 完成', job_id)
     except Exception as e:
-        logging.warning('[API] backtest/run: %s', e)
-        return jsonify({'success': False, 'error': str(e)}), 500
+        logging.warning('[API] backtest job %s 失败: %s', job_id, e)
+        job.update({'status': 'error', 'error': str(e)[:300],
+                    'finished_at': _now_str()})
 
 
 def _warm_enrich_events():
