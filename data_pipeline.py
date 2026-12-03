@@ -280,8 +280,14 @@ def _predict_htft(m, conf, max_goals=5):
 
 
 def _parse_ev_dt(ev):
-    """Bzzoiro 事件的开赛时间：优先 commence_utc，其次 commence_cst / kickoff / date。"""
-    for k in ('commence_utc', 'commence_cst', 'kickoff', 'date'):
+    """Bzzoiro 事件的开赛时间：优先 commence_utc，其次 commence_cst / event_date / kickoff / date。
+
+    为什么要把 event_date 也认上：线上已完赛事件的真实开赛字段就是 event_date（UTC ISO，
+    见 bizzoiro_client._cst_dt），只认 commence_* 会让「队名+日期」兜底在线上几乎
+    永远解析失败——日期消歧形同虚设，同一对球队的多场记录只能瞎取最近的一场。
+    这里统一截成 naive datetime，与 BtBet.created_at（默认 utcnow）可比。
+    """
+    for k in ('commence_utc', 'commence_cst', 'event_date', 'kickoff', 'date'):
         v = (ev or {}).get(k)
         if not v:
             continue
@@ -297,25 +303,51 @@ def _parse_ev_dt(ev):
 def _pick_by_date(cands, created_at, max_days=3):
     """队名兜底匹配时，必须再用日期消歧：同一对球队 7 天内可能踢两场（联赛+杯赛），
     只按队名取"第一个赛果"会把今天的注单按上一场比分结算——这正是命中率异常的可疑来源。
-    唯一候选且无日期信息时才允许直接采用；多候选无日期信息则放弃结算（宁缺毋滥）。"""
+
+    规则（宁可漏算，不能错算）：
+    - 去重后唯一候选才允许直接采用（无日期信息也能结算）；
+    - 多候选时只接受 created_at ±max_days 天窗口内的场次，取最近的一场；
+    - 窗口内候选不唯一（≥2 个）、且候选池里还混着窗口外的其它场次时，无法判断注单
+      对应哪一场，直接返回 None 放弃结算，由调用方计入 skipped。
+      错结算会污染命中率，比漏算一条危害大得多。
+    """
     cands = [c for c in (cands or []) if c]
     if not cands:
         return None
+    # 去重：同一事件会被不同日期窗口重复拉到（ID 相同），否则"多候选"会误判成歧义
+    if len(cands) > 1:
+        seen, uniq = set(), []
+        for c in cands:
+            cid = c.get('id') if isinstance(c, dict) else None
+            key = ('id', str(cid)) if cid is not None else ('obj', id(c))
+            if key in seen:
+                continue
+            seen.add(key)
+            uniq.append(c)
+        cands = uniq
     if len(cands) == 1:
         return cands[0]
     base = created_at if isinstance(created_at, datetime) else None
     if base is None:
         return None
     best, best_gap = None, None
+    in_window = out_window = 0
     for c in cands:
         dt = _parse_ev_dt(c)
         if dt is None:
             continue
         gap = abs((dt - base).total_seconds())
         if gap > max_days * 86400:
+            out_window += 1
             continue
+        in_window += 1
         if best_gap is None or gap < best_gap:
             best, best_gap = c, gap
+    if best is None:
+        return None
+    # 窗口内分不清是哪一场，而池子里还有别的比赛：放弃，别把别的比赛算进来
+    if in_window > 1 and out_window:
+        return None
     return best
 
 
@@ -378,11 +410,16 @@ def is_finished_event(ev):
     return False
 
 
-def settle_finished():
+def settle_finished(return_stats=False):
     """赛后结算（高覆盖）：构建「事件ID + 队名」双索引的赛果表，按ID优先、队名兜底回填。
     - 已完赛列表 fetch_finished_events（近7天）覆盖大多数场次；
     - 待结算的数字事件ID再逐个补查（列表可能不含）；
     - 竞彩编号场次（无 Bzzoiro ID）靠队名规约匹配，闭环样本。
+
+    返回值：默认返回结算条数（兼容 maintenance / daily_job / 老脚本）；
+    return_stats=True 时返回 {'settled': 结算数, 'skipped': 因多候选歧义而放弃的条数}。
+    加 skipped 是因为「放弃」和「没数据」是两种不同情况，只有分开计数才能发现
+    匹配规则是不是把本来能结算的单子也挡掉了。
     """
     try:
         from bizzoiro_client import API_KEY, BASE_URL, fetch_finished_events
@@ -427,6 +464,7 @@ def settle_finished():
 
         pending_q = BtBet.query.filter_by(settled_at=None).all()
         settled = 0
+        skipped = 0
 
         # 2) 数字事件ID逐个补查（并发）
         eids, seen = [], set()
@@ -476,9 +514,14 @@ def settle_finished():
             ev = results.get(eid)
             if ev is None:
                 cands = name_idx.get((_norm(_cn(b.home_team)), _norm(_cn(b.away_team)))) or []
+                if not cands:
+                    continue
                 ev = _pick_by_date(cands, b.created_at)
-            if ev is None:
-                continue
+                if ev is None:
+                    # 多个候选里混有 ±3 天外的其它场次、又无法唯一确定是哪一场：
+                    # 放弃结算并计数——宁可漏算，也不能按错场次结算。
+                    skipped += 1
+                    continue
             # 学习别名：命中同一场比赛时，记录名(竞彩中文) 与 事件名(Bzzoiro英文) 可能不同
             try:
                 from team_alias import learn
@@ -508,7 +551,7 @@ def settle_finished():
             settled += 1
         if settled:
             db.session.commit()
-        logger.info('[pipeline] settled %d bets', settled)
+        logger.info('[pipeline] settled %d bets (skipped ambiguous %d)', settled, skipped)
 
         # 4) 串关结算（同一批赛果）
         try:
@@ -517,9 +560,13 @@ def settle_finished():
             logger.info('[pipeline] settled %d parlays', n3)
         except Exception as e:
             logger.warning('[pipeline] parlay settle error: %s', e)
+        if return_stats:
+            return {'settled': settled, 'skipped': skipped}
         return settled
     except Exception as e:
         logger.warning('[pipeline] settle error: %s', e)
+        if return_stats:
+            return {'settled': 0, 'skipped': 0, 'error': str(e)[:200]}
         return 0
 
 
@@ -582,7 +629,7 @@ def resettle_recent(days=14, limit=300):
                         not_played.add(_e)
         stats = {'days': days, 'bet_rows': len(rows), 'event_ids': len(ids),
                  'finished_events': len(events), 'checked': 0, 'changed': 0, 'no_score': 0,
-                 'reset_pending': 0}
+                 'reset_pending': 0, 'skipped': 0}
         for b in rows:
             eid = str(b.match_id)
             if eid in not_played:
@@ -681,6 +728,8 @@ def resettle_recent(days=14, limit=300):
                 continue
             _ev = _cands[0] if len(_cands) == 1 else _pick_by_date(_cands, b.created_at)
             if not _ev:
+                # 多候选且在 ±3 天窗口内有歧义：放弃结算，计入 skipped（见 _pick_by_date）
+                stats['skipped'] += 1
                 continue
             hs, aw = _ev.get('home_score'), _ev.get('away_score')
             if hs is None or aw is None:
@@ -712,6 +761,255 @@ def resettle_recent(days=14, limit=300):
     except Exception as e:
         logger.warning('[pipeline] resettle error: %s', e)
         return {'error': str(e)[:200]}
+
+
+def _norm_name(s):
+    """队名规约：去空格/连字符、转小写。只给新回填/覆盖率逻辑用，不动既有结算路径。"""
+    return str(s or '').replace(' ', '').replace('-', '').strip().lower()
+
+
+def _canon_name(s):
+    """队名别名归一（team_alias.canon），归一名不可用时原样返回，绝不让诊断逻辑崩掉。"""
+    try:
+        from team_alias import canon
+        return canon(s or '')
+    except Exception:
+        return s or ''
+
+
+def backfill_halftime(days=90, limit=400):
+    """半场比分回填：把历史 HTFT 作废单按真实半场比分重新判定。
+
+    背景：线上 269 条半全场（HTFT）注单全部 void，根因是历史事件里没有半场比分
+    （早期还有把未开赛事件当 0-0 结算的次生问题）。`_ht_scores` 已经兼容多种字段，
+    但结算入口 `settle_finished` 只处理「待结算」，已经落成 void 的单子不会再看一眼——
+    所以必须单独回填。
+
+    做法（宁缺毋滥）：
+    - 只扫 `outcome IS NULL OR outcome == 'void'` 的 HTFT 注单；
+    - 数字事件ID → 并发 `GET /events/{id}/`，必须 `is_finished_event` 通过；
+    - 竞彩编号（无事件ID / 查不到）→ 用「队名 + created_at」在已完赛列表里找，
+      按日期懒加载 ±2 天窗口，匹配交给 `_pick_by_date`（含歧义放弃守卫）；
+    - 必须同时拿到全场比分和 `_ht_scores` 的两个半场比分才重算；
+      拿不到半场就保持原状，绝不拿全场比分或 0-0 去猜——那只会把 void 改成假输赢。
+
+    幂等：回填成功 outcome 变成 win/lose，不再进入扫描范围；重复调用只会在
+    still_missing 里重复计数，不会改写已定结论。
+
+    返回统计（只加字段不删）：
+    {days, scanned, checked, filled, still_missing, skipped, no_ht, by_id, by_name}
+    - checked：拿到完整赛果（含半场）并尝试重算的条数
+    - filled：真正改判成功的条数（outcome 为 win/lose）
+    - still_missing：查不到事件/未开赛/缺全场比分/缺半场比分的条数
+    - skipped：多候选歧义而放弃的条数（`_pick_by_date` 返回 None）
+    恒有 filled + still_missing + skipped == scanned。
+    """
+    try:
+        from bizzoiro_client import API_KEY, BASE_URL, fetch_finished_events
+        if not API_KEY:
+            return {'error': 'BZZOIRO_API_KEY 未配置'}
+        import backtest as bt
+        from backtest_models import BtBet, db
+
+        stats = {'days': days, 'scanned': 0, 'checked': 0, 'filled': 0,
+                 'still_missing': 0, 'skipped': 0, 'no_ht': 0,
+                 'by_id': 0, 'by_name': 0}
+        cutoff = datetime.utcnow() - timedelta(days=int(days or 90))
+        q = BtBet.query.filter(BtBet.play_type == 'HTFT') \
+            .filter((BtBet.outcome.is_(None)) | (BtBet.outcome == 'void'))
+        if days:
+            # created_at 为空的旧数据也要扫（否则历史单永远救不回来）
+            q = q.filter((BtBet.created_at.is_(None)) | (BtBet.created_at >= cutoff))
+        lim = int(limit) if limit and int(limit) > 0 else 400
+        rows = q.order_by(BtBet.created_at.desc()).limit(lim).all()
+        stats['scanned'] = len(rows)
+        if not rows:
+            return stats
+
+        # 1) 数字事件ID批量补查（并发），失败不抛
+        eids, seen = [], set()
+        for b in rows:
+            e = str(b.match_id or '')
+            if e.isdigit() and e not in seen:
+                seen.add(e)
+                eids.append(e)
+        events = {}
+
+        def _fetch_one(eid):
+            try:
+                import requests
+                resp = requests.get(f'{BASE_URL}/events/{eid}/',
+                                    headers={'Authorization': f'Token {API_KEY}'}, timeout=10)
+                if resp.status_code == 200:
+                    ev = resp.json()
+                    if isinstance(ev, dict):
+                        return eid, ev
+            except Exception:
+                pass
+            return eid, None
+
+        if eids:
+            try:
+                from concurrent.futures import ThreadPoolExecutor
+                with ThreadPoolExecutor(max_workers=8) as ex:
+                    for _eid, _ev in ex.map(_fetch_one, eids):
+                        if _ev:
+                            events[_eid] = _ev
+            except Exception:
+                for _eid in eids:
+                    _k, _ev = _fetch_one(_eid)
+                    if _ev:
+                        events[_k] = _ev
+
+        # 2) 队名兜底索引：按日期小窗口懒加载（整段三个月一次拉会被接口截断）
+        _date_cache = {}
+        _name_idx = {}
+
+        def _load_near(d):
+            key = d.strftime('%Y-%m-%d')
+            if key in _date_cache:
+                return
+            _date_cache[key] = 0
+            try:
+                evs = fetch_finished_events(
+                    date_from=(d - timedelta(days=2)).strftime('%Y-%m-%d'),
+                    date_to=(d + timedelta(days=2)).strftime('%Y-%m-%d'), limit=400) or []
+            except Exception:
+                evs = []
+            for _e in evs:
+                if not is_finished_event(_e):
+                    continue
+                _k = (_norm_name(_canon_name(_e.get('home_team'))),
+                      _norm_name(_canon_name(_e.get('away_team'))))
+                if _k[0] and _k[1]:
+                    _name_idx.setdefault(_k, []).append(_e)
+            _date_cache[key] = len(evs)
+
+        for b in rows:
+            eid = str(b.match_id or '')
+            ev = events.get(eid) if eid.isdigit() else None
+            via = 'id' if ev is not None else ''
+            if ev is None:
+                # 无ID或事件ID查不到：用队名+日期兜底
+                base_dt = b.created_at if isinstance(b.created_at, datetime) else None
+                if base_dt is None or not (b.home_team and b.away_team):
+                    stats['still_missing'] += 1
+                    continue
+                _k = (_norm_name(_canon_name(b.home_team)),
+                      _norm_name(_canon_name(b.away_team)))
+                cands = _name_idx.get(_k) or []
+                if not cands:
+                    _load_near(base_dt)
+                    cands = _name_idx.get(_k) or []
+                if not cands:
+                    stats['still_missing'] += 1
+                    continue
+                ev = _pick_by_date(cands, base_dt)
+                if ev is None:
+                    # 多候选歧义：放弃，宁可不结算也不按错场次改判
+                    stats['skipped'] += 1
+                    continue
+                via = 'name'
+            if not is_finished_event(ev):
+                # 未开赛/状态未知：保持 void 或待结算，等真实赛果
+                stats['still_missing'] += 1
+                continue
+            hs, aw = ev.get('home_score'), ev.get('away_score')
+            if hs is None or aw is None:
+                stats['still_missing'] += 1
+                continue
+            stats['checked'] += 1
+            stats['by_id' if via == 'id' else 'by_name'] += 1
+            hht, aht = _ht_scores(ev)
+            if hht is None or aht is None:
+                # 只有全场没有半场：HTFT 判不了，保持原状（关键：不能瞎猜）
+                stats['no_ht'] += 1
+                stats['still_missing'] += 1
+                continue
+            actual = 'H' if hs > aw else 'A' if hs < aw else 'D'
+            try:
+                outcome, pnl = bt._eval_play(b, actual, hs, aw, hht, aht, b.stake or 1.0)
+            except Exception:
+                outcome, pnl = 'void', 0.0
+            if outcome == 'void':
+                # 选项/赔率异常，仍判不出来：不算救回，保持原状
+                stats['still_missing'] += 1
+                continue
+            b.outcome = outcome
+            b.pnl = pnl
+            b.settled_at = bt._now_str()
+            try:
+                b.home_score, b.away_score = hs, aw
+                b.home_score_ht, b.away_score_ht = hht, aht
+            except Exception:
+                pass
+            stats['filled'] += 1
+        if stats['filled']:
+            db.session.commit()
+            try:
+                from backtest import clear_summary_cache
+                clear_summary_cache()
+            except Exception:
+                pass
+        logger.info('[pipeline] backfill_halftime %s', stats)
+        return stats
+    except Exception as e:
+        logger.warning('[pipeline] backfill_halftime error: %s', e)
+        try:
+            from backtest_models import db
+            db.session.rollback()
+        except Exception:
+            pass
+        return {'error': str(e)[:200]}
+
+
+def settlement_coverage():
+    """结算覆盖率诊断：已结算注单里有多少真的带着比分快照。
+
+    为什么需要单独看：线上 83% 的 1X2 注单有比分快照，但半全场因历史事件缺半场比分
+    大量作废。只看命中率分不清"模型错"还是"结算数据缺"——用覆盖率能直接定位
+    是数据回填问题还是策略问题。本函数只供 /health 或诊断脚本调用（不接 app.py）。
+
+    口径：
+    - total：全部注单数（含待结算）
+    - settled：outcome 非空（win/lose/void）
+    - with_score：settled 中 home_score / away_score 都有值
+    - with_ht：settled 中 home_score_ht / away_score_ht 都有值
+    - score_ratio / ht_ratio：with_score / with_ht 占 settled 的百分比（保留 2 位）
+    - by_play：按 play_type 分组的同一组指标（None 归为 'UNKNOWN'）
+    分母为 0 时比例返回 0.0，不抛异常。
+    """
+    zeros = {'total': 0, 'settled': 0, 'with_score': 0, 'with_ht': 0,
+             'score_ratio': 0.0, 'ht_ratio': 0.0, 'by_play': {}}
+    try:
+        from backtest_models import BtBet, db
+        rows = db.session.query(
+            BtBet.play_type, BtBet.outcome,
+            BtBet.home_score, BtBet.away_score,
+            BtBet.home_score_ht, BtBet.away_score_ht).all()
+    except Exception as e:
+        logger.warning('[pipeline] settlement_coverage error: %s', e)
+        zeros['error'] = str(e)[:200]
+        return zeros
+
+    def _agg(items):
+        total = len(items)
+        settled = sum(1 for r in items if r.outcome is not None)
+        with_score = sum(1 for r in items if r.outcome is not None
+                         and r.home_score is not None and r.away_score is not None)
+        with_ht = sum(1 for r in items if r.outcome is not None
+                      and r.home_score_ht is not None and r.away_score_ht is not None)
+        return {'total': total, 'settled': settled,
+                'with_score': with_score, 'with_ht': with_ht,
+                'score_ratio': round(with_score * 100.0 / settled, 2) if settled else 0.0,
+                'ht_ratio': round(with_ht * 100.0 / settled, 2) if settled else 0.0}
+
+    out = _agg(rows)
+    buckets = {}
+    for r in rows:
+        buckets.setdefault(r.play_type or 'UNKNOWN', []).append(r)
+    out['by_play'] = {k: _agg(v) for k, v in buckets.items()}
+    return out
 
 
 def expire_stale(days=_STALE_DAYS):
@@ -767,6 +1065,9 @@ def expire_stale(days=_STALE_DAYS):
 def run_full():
     """完整流水线（定时任务入口）。"""
     n1 = run_pipeline()
-    n2 = settle_finished()
+    _st = settle_finished(return_stats=True)
+    n2 = _st.get('settled', 0) if isinstance(_st, dict) else _st
     n3 = expire_stale()
-    return {'snapshots': n1, 'settled': n2, 'expired': n3}
+    # 只加字段：skipped 是"因多候选歧义主动放弃"的条数，单独暴露便于发现匹配规则过严
+    return {'snapshots': n1, 'settled': n2, 'expired': n3,
+            'settle_skipped': _st.get('skipped', 0) if isinstance(_st, dict) else 0}
