@@ -449,6 +449,23 @@ img,svg,table{max-width:100%}
 @media(max-width:900px){.parlay-close{display:inline-block}.parlay-panel{transition:transform .3s}}
 .parlay-list{flex:1;overflow-y:auto;padding:6px 12px;max-height:300px}
 .parlay-empty{text-align:center;color:var(--text-muted);padding:20px 0;font-size:0.74rem;line-height:1.5}
+.cmp-box{margin:6px 10px 8px;border:1px solid var(--border-light);border-radius:9px;background:#fff;overflow:hidden}
+.cmp-head{display:flex;align-items:center;gap:6px;padding:6px 8px;background:var(--card-stripe);font-size:0.72rem;font-weight:700}
+.cmp-head #cmpTitle{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.cmp-refresh{font-size:0.62rem;color:var(--text-muted);font-weight:600}
+.cmp-close{border:0;background:transparent;font-size:1rem;line-height:1;color:var(--text-muted);cursor:pointer;padding:0 2px}
+.cmp-body{padding:6px 8px;font-size:0.68rem}
+.cmp-row{display:grid;grid-template-columns:1.4fr 1fr 1fr 1fr;gap:4px;padding:3px 0;border-bottom:1px dashed var(--border-light)}
+.cmp-row:last-child{border-bottom:0}
+.cmp-row.hdr{color:var(--text-muted);font-weight:700;font-size:0.62rem}
+.cmp-row.jc{font-weight:700;color:#047857}
+.cmp-row.fair{color:#1d4ed8;font-weight:700}
+.cmp-row span.num{text-align:right;font-variant-numeric:tabular-nums}
+.cmp-edge{display:flex;gap:8px;flex-wrap:wrap;margin-top:4px;font-size:0.62rem}
+.cmp-edge b{font-weight:700}
+.cmp-edge .pos{color:#047857}
+.cmp-edge .neg{color:#b91c1c}
+.cmp-note{padding:0 8px 6px;font-size:0.6rem;color:var(--text-muted);line-height:1.4}
 .parlay-item{background:var(--card-stripe);border-radius:9px;padding:8px 10px;margin-bottom:5px;display:flex;justify-content:space-between;align-items:center;font-size:0.74rem}
 .parlay-item .info{flex:1;min-width:0}
 .parlay-item .match-teams-small{font-weight:700;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
@@ -917,6 +934,15 @@ img,svg,table{max-width:100%}
     <button class="parlay-close" onclick="closeParlayPanel()" title="关闭面板">&times;</button>
   </div>
   <div class="parlay-list" id="parlayList"><div class="parlay-empty">点击比赛中的赔率按钮添加至串关<br>至少选择2场比赛后生成方案</div></div>
+  <div class="cmp-box" id="cmpBox" style="display:none">
+    <div class="cmp-head">
+      <span id="cmpTitle">国际赔率对比</span>
+      <span class="cmp-refresh" id="cmpAgo"></span>
+      <button class="cmp-close" onclick="closeCompare()" title="关闭">&times;</button>
+    </div>
+    <div class="cmp-body" id="cmpBody"></div>
+    <div class="cmp-note" id="cmpNote"></div>
+  </div>
   <div class="parlay-footer">
     <div class="parlay-attrs">
       <div class="parlay-calc"><span class="calc-label" id="parlayType">--串1</span><span class="calc-val" id="comboOdds">--</span></div>
@@ -2225,17 +2251,85 @@ function renderParlay() {
 
 function toggleOdds(mid,opt,odds,mode){
   const key = mode === 'hcp' ? mid+'_hcp_'+opt : mid+'_'+opt;
-  if(parlaySelections[key]&&parlaySelections[key].option===opt) delete parlaySelections[key];
+  if(parlaySelections[key]&&parlaySelections[key].option===opt){
+    delete parlaySelections[key];
+    if(!Object.keys(parlaySelections).length) closeCompare();
+  }
   else {
     // 队名/联赛/时间从当前赛程数据回查，避免把外部文本拼进 onclick 属性
     const pool = (currentMatches||[]).concat(allMatches||[]);
     const found = pool.filter(function(x){ return x && String(x.match_id)===String(mid); })[0] || {};
     parlaySelections[key]={key, match_id:mid, option:opt, odds:odds, home_team:found.home_team||'', away_team:found.away_team||'', league:found.league||'', match_time:found.match_time||'', mode:mode||'spf'};
+    openCompare(mid);
   }
   renderParlay();
 }
-function removeParlayItem(key){delete parlaySelections[key];renderParlay()}
-function clearParlay(){parlaySelections={};renderParlay()}
+function removeParlayItem(key){delete parlaySelections[key];if(!Object.keys(parlaySelections).length)closeCompare();renderParlay()}
+function clearParlay(){parlaySelections={};closeCompare();renderParlay()}
+
+/* ── 单场赔率对比：选中一注后列出竞彩 / 国际盘 / 去水公平价，60 秒自动刷新 ── */
+var _cmpMid=null,_cmpTimer=null;
+function openCompare(mid){
+  if(!mid) return;
+  _cmpMid=String(mid);
+  document.getElementById('cmpBox').style.display='block';
+  loadCompare(false);
+  if(_cmpTimer) clearInterval(_cmpTimer);
+  _cmpTimer=setInterval(function(){ loadCompare(true); },60000);
+}
+function closeCompare(){
+  if(_cmpTimer){clearInterval(_cmpTimer);_cmpTimer=null;}
+  _cmpMid=null;
+  var box=document.getElementById('cmpBox');
+  if(box) box.style.display='none';
+}
+function _cmpNum(v){ return (v&&v>1)? (Math.round(v*100)/100).toFixed(2) : '—'; }
+async function loadCompare(silent){
+  if(!_cmpMid) return;
+  var body=document.getElementById('cmpBody');
+  if(!body) return;
+  if(!silent) body.innerHTML='<div style="color:var(--text-muted)">读取国际盘…</div>';
+  try{
+    var resp=await fetch('/api/odds-compare?match_id='+encodeURIComponent(_cmpMid)+'&ts='+Date.now(),{cache:'no-store'});
+    var d=await resp.json();
+    if(!d.success){ body.innerHTML='<div style="color:#b91c1c">'+esc(d.error||'获取失败')+'</div>'; return; }
+    renderCompare(d);
+  }catch(e){
+    if(!silent) body.innerHTML='<div style="color:#b91c1c">网络错误，60 秒后自动重试</div>';
+  }
+}
+function renderCompare(d){
+  var m=d.match||{}, jc=d.jingcai||{}, fair=d.fair||{}, edges=d.edges||{}, intl=d.intl||{};
+  document.getElementById('cmpTitle').textContent=(m.home_team||'')+' vs '+(m.away_team||'')+' · '+esc(m.match_id||'');
+  var now=new Date();
+  document.getElementById('cmpAgo').textContent=('0'+now.getHours()).slice(-2)+':'+('0'+now.getMinutes()).slice(-2);
+  var rows=['<div class="cmp-row hdr"><span>来源</span><span class="num">主胜</span><span class="num">平</span><span class="num">客胜</span></div>'];
+  rows.push('<div class="cmp-row jc"><span>竞彩官方</span><span class="num">'+_cmpNum(jc.home)+'</span><span class="num">'+_cmpNum(jc.draw)+'</span><span class="num">'+_cmpNum(jc.away)+'</span></div>');
+  (intl.bookmakers||[]).forEach(function(b){
+    rows.push('<div class="cmp-row"><span>'+esc(b.name||'国际')+'</span><span class="num">'+_cmpNum(b.home)+'</span><span class="num">'+_cmpNum(b.draw)+'</span><span class="num">'+_cmpNum(b.away)+'</span></div>');
+  });
+  if(fair.home){
+    rows.push('<div class="cmp-row fair"><span>去水公平价</span><span class="num">'+_cmpNum(fair.home)+'</span><span class="num">'+_cmpNum(fair.draw)+'</span><span class="num">'+_cmpNum(fair.away)+'</span></div>');
+  }
+  var edgeHtml='';
+  if(edges && (edges.home!==null||edges.draw!==null||edges.away!==null)){
+    function one(lbl,v){
+      if(v===null||v===undefined) return '<b>'+lbl+' —</b>';
+      var cls=v>=0?'pos':'neg';
+      return '<b class="'+cls+'">'+lbl+' '+(v>0?'+':'')+v+'%</b>';
+    }
+    edgeHtml='<div class="cmp-edge">竞彩 vs 公平价：'+one('主',edges.home)+one('平',edges.draw)+one('客',edges.away)+'</div>';
+  }
+  document.getElementById('cmpBody').innerHTML=rows.join('')+edgeHtml;
+  var note=document.getElementById('cmpNote');
+  if(!intl.available){
+    note.textContent='这场暂时没有国际盘（上游只覆盖部分赛事），下面只有竞彩报价。';
+  }else{
+    var n=intl.count||0;
+    note.textContent='国际盘 '+n+' 家来源 · 隐含和 '+(intl.implied_sum?(Math.round(intl.implied_sum*1000)/1000):'—')+' · 正数表示竞彩给得比公平价高（相对有肉），负数表示买贵了';
+  }
+}
+
 
 function generatePlan(){
   const calc=parlayCalc(),items=calc.items;
