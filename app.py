@@ -110,6 +110,18 @@ def _migrate_bt_bets():
             if res.rowcount:
                 conn.commit()
                 logging.info('[迁移] 回填 %d 条估算赔率记录为 estimated=1', res.rowcount)
+        # 模型版本 / 权重：用于「按模型版本对比战绩」与加权复盘。
+        # 旧记录留空（NULL）归入「未标注」，不参与版本优劣比较。
+        if 'model_version' not in cols:
+            with db.engine.connect() as conn:
+                conn.execute(text("ALTER TABLE bt_bets ADD COLUMN model_version VARCHAR(32)"))
+                conn.commit()
+            logging.info('[迁移] bt_bets 已补充 model_version 列（按版本复盘）')
+        if 'model_weight' not in cols:
+            with db.engine.connect() as conn:
+                conn.execute(text("ALTER TABLE bt_bets ADD COLUMN model_weight FLOAT"))
+                conn.commit()
+            logging.info('[迁移] bt_bets 已补充 model_weight 列（加权复盘）')
     except Exception as e:
         logging.warning('[迁移] bt_bets estimated 列检查/回填失败: %s', e)
 
@@ -1201,6 +1213,41 @@ def play_review_api():
         return jsonify({'success': False, 'error': str(e)[:200], 'data': {'plays': []}})
 
 
+@app.route('/api/equity')
+def equity_api():
+    """资金曲线与回撤：按日累计盈亏、当前本金、最大回撤、最长连亏。
+
+    与 /api/backtest 的区别：那个回答"命中率多少"，这个回答"按这个仓位
+    打下去，资金曲线长什么样、最难看的时候有多难看"。
+    """
+    try:
+        import equity
+        period = request.args.get('period', 'all')
+        model_name = request.args.get('model_name') or None
+        return jsonify({'success': True, 'data': equity.curve(period=period,
+                                                             model_name=model_name)})
+    except Exception as e:
+        logging.warning('[API] equity: %s', e)
+        return jsonify({'success': False, 'error': str(e)[:200],
+                        'data': {'points': [], 'summary': {}}})
+
+
+@app.route('/api/clv')
+def clv_api():
+    """CLV（收盘价对比）：下注时赔率 vs 临场收盘赔率，正=长期赢价。
+
+    缺收盘价快照时如实返回 available=False + 原因，不估算、不编造。
+    """
+    try:
+        import clv
+        period = request.args.get('period', 'all')
+        return jsonify({'success': True, 'data': clv.clv_stats(period=period)})
+    except Exception as e:
+        logging.warning('[API] clv: %s', e)
+        return jsonify({'success': False, 'error': str(e)[:200],
+                        'data': {'available': False, 'reason': '服务异常'}})
+
+
 @app.route('/api/backtest/diag')
 def backtest_diag():
     """回测数据体检：按玩法/结果计数、按信心等级平均赔率与命中率、最近 10 条 1X2 样本。"""
@@ -1326,7 +1373,22 @@ def news_refresh():
 
 @app.route('/api/backtest/run', methods=['POST'])
 def backtest_run():
-    """手动触发一次流水线：拉取快照 + 结算已完赛（含历史预测与串关）。"""
+    """手动触发一次流水线：拉取快照 + 结算已完赛（含历史预测与串关）。
+
+    写操作必须带管理令牌：这个接口会发上百个外部请求并改写库里的结算结果，
+    暴露在公网无鉴权等于把「谁都能重置我的战绩」写进产品里。
+    令牌用环境变量 BT_RUN_TOKEN 配置；未配置时拒绝执行（fail-closed），
+    避免"忘了配环境变量 = 默认开放"。
+    """
+    _token = os.environ.get('BT_RUN_TOKEN', '').strip()
+    if not _token:
+        return jsonify({'success': False,
+                        'error': '写接口未启用：请先在服务器设置 BT_RUN_TOKEN'}), 403
+    _given = (request.headers.get('X-Admin-Token') or
+              request.args.get('token') or '').strip()
+    if _given != _token:
+        logging.warning('[API] backtest/run 拒绝：令牌不匹配')
+        return jsonify({'success': False, 'error': '令牌无效'}), 403
     try:
         from data_pipeline import run_full
         res = run_full()
