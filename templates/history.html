@@ -110,6 +110,12 @@ a{text-decoration:none;color:inherit}
 .bd-est{opacity:.75}
 .bd-row .good{color:var(--high);font-weight:800}
 .bd-row .bad{color:var(--low);font-weight:800}
+/* 概率分档表：桌面为普通表格，窄屏由 900px 媒体查询改为卡片堆叠（不横向滚动） */
+.pr-table{width:100%;border-collapse:collapse;font-size:0.7rem}
+.pr-table th{background:var(--btn-bg);color:var(--text-muted);font-weight:800;font-size:0.62rem;text-align:left;padding:6px 8px;border-bottom:1px solid var(--border-light);white-space:nowrap}
+.pr-table td{padding:6px 8px;border-bottom:1px solid var(--border-light);vertical-align:top}
+.pr-table tr:last-child td{border-bottom:none}
+.pr-table td:first-child{font-weight:700;color:var(--text)}
 /* 玩法专业评估（play review） */
 .pr-headline{font-size:0.7rem;font-weight:800;color:var(--text);margin:14px 0 6px;display:flex;flex-wrap:wrap;gap:6px;align-items:baseline}
 .pr-method{font-size:0.6rem;color:var(--text-muted);line-height:1.6;margin-bottom:8px}
@@ -132,10 +138,39 @@ a{text-decoration:none;color:inherit}
 .pr-bar.pos{background:var(--high)}
 .pr-bar.neg{background:var(--low)}
 .pr-verdict{font-size:0.6rem;margin-top:7px;color:var(--text-muted);border-top:1px dashed var(--border-light);padding-top:6px;line-height:1.6}
-@media(max-width:520px){.pr-grid{grid-template-columns:1fr}}
+/* 指标区：桌面一行一项（标签靠左、数值靠右），≤520px 变成两列数字网格 */
+.pr-badges{display:flex;gap:4px;align-items:center;flex-wrap:wrap;justify-content:flex-end}
+.pr-metrics{margin-top:4px}
+.pr-metric{display:flex;align-items:baseline;justify-content:space-between;gap:8px;font-size:0.62rem;color:var(--text-muted);line-height:1.7}
+.pr-metric .pm-k{flex:0 0 auto}
+.pr-metric .pm-v{text-align:right;color:var(--text);overflow-wrap:anywhere}
+.pr-metric .pm-v b{font-weight:800}
+.pr-metric .pm-s{color:var(--text-muted);font-weight:400;font-size:0.56rem;margin-left:3px}
+/* 结算自检覆盖率偏低时用琥珀底醒目提示，替代原来的灰字 */
+.pr-warn{background:var(--amber-soft);border:1px solid var(--amber-border);color:var(--amber-text);border-radius:8px;padding:8px 10px;font-weight:600;line-height:1.6}
+@media(max-width:520px){
+  .pr-grid{grid-template-columns:1fr}
+  .pr-head{display:block}
+  .pr-badges{margin-top:5px;justify-content:flex-start}
+  .pr-metrics{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:4px 10px}
+  .pr-metric{gap:6px;line-height:1.5}
+  .pr-metric .pm-v{min-width:0}
+  .pr-metric .pm-s{display:block;margin-left:0;text-align:right}
+}
 .footer{text-align:center;padding:20px 24px;color:var(--text-muted);font-size:0.72rem;border-top:1px solid var(--border);margin-top:36px;background:var(--card-bg);max-width:1100px;margin-left:auto;margin-right:auto}
 .footer .disclaimer{color:var(--low);font-weight:600;margin-bottom:5px}
 @media(max-width:900px){.header{padding:8px 12px}.nav-links{width:100%;justify-content:center}.container{padding:16px}.stat-grid{grid-template-columns:repeat(2,1fr)}}
+/* 概率分档表在 ≤900px 改为卡片堆叠：首列做卡片标题，其余单元格用 data-label 显示行名 */
+@media(max-width:900px){
+  .pr-table thead{display:none}
+  .pr-table,.pr-table tbody,.pr-table tr,.pr-table td{display:block;width:100%;box-sizing:border-box}
+  .pr-table tr{border:1px solid var(--border-light);border-radius:10px;padding:8px 10px;margin-bottom:8px;background:var(--card-bg)}
+  .pr-table td{display:flex;align-items:baseline;justify-content:space-between;gap:12px;padding:3px 0;border:none;text-align:right;font-size:0.78rem;line-height:1.5;overflow-wrap:anywhere}
+  .pr-table td::before{content:attr(data-label);flex:0 0 auto;color:var(--text-muted);font-weight:600;text-align:left}
+  .pr-table td[data-label=""]::before,.pr-table td:not([data-label])::before{display:none}
+  .pr-table td:first-child{display:block;text-align:left;font-weight:800;color:var(--text);border-bottom:1px dashed var(--border-light);margin-bottom:5px;padding-bottom:5px}
+  .pr-table td:first-child::before{display:none}
+}
 </style>
 </head>
 <body>
@@ -298,12 +333,59 @@ async function loadBacktestPanel(){
   try{
     var res = await Promise.all([
       fetch('/api/backtest').then(function(r){ return r.ok ? r.json() : null; }).catch(function(){ return null; }),
-      fetch('/api/play-review').then(function(r){ return r.ok ? r.json() : null; }).catch(function(){ return null; })
+      fetch('/api/play-review').then(function(r){ return r.ok ? r.json() : null; }).catch(function(){ return null; }),
+      fetch('/api/equity').then(function(r){ return r.ok ? r.json() : null; }).catch(function(){ return null; }),
+      fetch('/api/clv').then(function(r){ return r.ok ? r.json() : null; }).catch(function(){ return null; })
     ]);
-    var s = res[0], pr = res[1];
+    var s = res[0], pr = res[1], eq = res[2], cv = res[3];
     if(!s){ c.innerHTML='<div class="empty" style="padding:24px">回测数据加载失败，请刷新页面重试</div>'; return; }
-    renderBacktestPanel(s, (pr && pr.success) ? pr.data : null);
+    renderBacktestPanel(s, (pr && pr.success) ? pr.data : null,
+                        (eq && eq.success) ? eq.data : null,
+                        (cv && cv.success) ? cv.data : null);
   }catch(e){ c.innerHTML='<div class="empty" style="padding:24px">回测数据加载失败：'+esc(e.message)+'</div>'; }
+}
+/* 资金曲线与 CLV：命中率回答「准不准」，这两个回答「按这个仓位打下去会怎样」。
+   数据缺失时如实说缺什么，不用 0 假装是结果。 */
+function renderEquity(eq, cv){
+  var s = (eq && eq.summary) || null;
+  if(!s || !s.n_bets){ return '<div class="bt-note">资金曲线：暂无已结算注单，攒够样本后自动生成。</div>'; }
+  var pts = (eq && eq.points) || [];
+  var svg = '';
+  if(pts.length >= 2){
+    var vals = pts.map(function(p){ return p.bankroll; });
+    var lo = Math.min.apply(null, vals), hi = Math.max.apply(null, vals);
+    var span = (hi - lo) || 1;
+    var step = 100 / (pts.length - 1);
+    var poly = pts.map(function(p, i){
+      var x = (i * step).toFixed(2);
+      var y = (28 - (p.bankroll - lo) / span * 26).toFixed(2);
+      return x + ',' + y;
+    }).join(' ');
+    svg = '<svg viewBox="0 0 100 30" preserveAspectRatio="none" style="width:100%;height:52px;display:block">' +
+          '<polyline points="' + poly + '" fill="none" stroke="var(--high)" stroke-width="1.2" vector-effect="non-scaling-stroke"></polyline></svg>';
+  }
+  var dd = s.max_drawdown_pct || 0;
+  var ddColor = dd <= 10 ? 'var(--high)' : dd <= 25 ? 'var(--amber)' : 'var(--low)';
+  var clvHtml = '';
+  if(!cv || !cv.available){
+    clvHtml = '<div class="bt-note">CLV（收盘价对比）：暂无可用收盘价，无法计算' +
+      (cv && cv.reason ? '（' + esc(cv.reason) + '）' : '') +
+      '。这项需要下注时赔率与临场收盘赔率成对存在，缺一侧就不估算。</div>';
+  }else{
+    var mc = cv.mean_clv_pct || 0;
+    clvHtml = '<div class="bt-note">CLV（收盘价对比）：平均 <b style="color:' +
+      (mc > 0 ? 'var(--high)' : mc < 0 ? 'var(--low)' : 'var(--text)') + '">' +
+      (mc > 0 ? '+' : '') + mc.toFixed(2) + '%</b> ｜ 正 CLV 占比 ' + (cv.positive_share || 0).toFixed(1) +
+      '% ｜ 覆盖 ' + (cv.coverage_pct || 0).toFixed(1) + '%（' + (cv.n || 0) + '/' + (cv.evaluated || 0) +
+      '）。CLV 长期为正，说明下注时点拿到了比收盘更好的价，比短期命中率更稳。</div>';
+  }
+  return '<div class="bt-note" style="font-weight:700;color:var(--text);margin-top:12px">资金曲线与收盘价（CLV）</div>' +
+    '<div class="bt-stats">' +
+      '<div class="bt-stat"><div class="num" style="color:var(--text)">' + (s.final_bankroll || 0).toFixed(0) + '</div><div class="lab">当前资金(起始' + (s.start_bankroll || 0).toFixed(0) + ')</div></div>' +
+      '<div class="bt-stat"><div class="num" style="color:' + ddColor + '">' + dd.toFixed(1) + '%</div><div class="lab">最大回撤</div></div>' +
+      '<div class="bt-stat"><div class="num" style="color:var(--text)">' + (s.longest_loss_streak || 0) + '</div><div class="lab">最长连亏(注)</div></div>' +
+      '<div class="bt-stat"><div class="num" style="color:var(--text)">' + (s.n_days || 0) + '</div><div class="lab">交易天数</div></div>' +
+    '</div>' + svg + clvHtml;
 }
 /* 玩法专业评估：把「命中率 vs 盈亏线」的差额、置信区间、显著性和月度稳定性摊开，
    目的不是给个漂亮数字，而是回答"这个玩法到底该不该继续推"。 */
@@ -326,17 +408,17 @@ function reviewCard(p){
   var emptyNote = (!p.n && p.voids) ? '<div class="pr-rows" style="color:var(--low)">全部 '+p.voids+' 条作废：缺少半场比分，无法结算</div>' : '';
   return '<div class="pr-card">' +
       '<div class="pr-head"><span class="pr-name">'+esc(p.play_cn)+(p.estimated?'（估算）':'')+'</span>'+
-        '<span style="display:flex;gap:4px">'+reviewVerdictBadge(p)+'<span class="pr-badge">'+esc(p.grade)+'级</span></span></div>' +
+        '<span class="pr-badges">'+reviewVerdictBadge(p)+'<span class="pr-badge">'+esc(p.grade)+'级</span></span></div>' +
       '<div class="pr-edge" style="color:'+edgeCol+'">'+(edge>0?'+':'')+edge+'pp<span class="lab">领先/落后盈亏线</span></div>' +
-      '<div class="pr-rows">' +
-        '样本 <b>'+p.n+'</b>（作废 '+p.voids+' ／ 待结算 '+p.pending+'）<br>' +
-        '命中率 <b>'+p.hit_rate+'%</b>（95%CI '+p.hit_ci[0]+'–'+p.hit_ci[1]+'）<br>' +
-        '盈亏线 <b>'+p.required_rate+'%</b>（同赔率必中率，>无优势=亏损）<br>' +
-        '统计显著性 p=<b>'+p.p_value+'</b>'+(p.p_value<0.10?'（显著）':'（不显著）')+'<br>' +
-        '按赔率应约 <b>'+p.expected_wins+'</b> 胜（实际 '+p.wins+'，偏差 z='+p.integrity_z+'）<br>' +
-        'ROI <b>'+(p.roi>0?'+':'')+p.roi+'%</b>（95%CI '+p.roi_ci[0]+'–'+p.roi_ci[1]+'%）<br>' +
-        '近30天 命中 '+(p.recent30?p.recent30.hit_rate:0)+'% / 盈亏线 '+(p.recent30?p.recent30.required_rate:0)+'%（n='+(p.recent30?p.recent30.n:0)+'）' +
-      '</div>' + emptyNote +
+      '<div class="pr-metrics">' +
+        '<div class="pr-metric"><span class="pm-k">样本</span><span class="pm-v"><b>'+p.n+'</b><span class="pm-s">作废 '+p.voids+'／待结算 '+p.pending+'</span></span></div>' +
+        '<div class="pr-metric"><span class="pm-k">命中率</span><span class="pm-v"><b>'+p.hit_rate+'%</b><span class="pm-s">95%CI '+p.hit_ci[0]+'–'+p.hit_ci[1]+'</span></span></div>' +
+        '<div class="pr-metric"><span class="pm-k">盈亏线</span><span class="pm-v"><b>'+p.required_rate+'%</b><span class="pm-s">同赔率必中率</span></span></div>' +
+        '<div class="pr-metric"><span class="pm-k">ROI</span><span class="pm-v"><b>'+(p.roi>0?'+':'')+p.roi+'%</b><span class="pm-s">95%CI '+p.roi_ci[0]+'–'+p.roi_ci[1]+'%</span></span></div>' +
+        '<div class="pr-metric"><span class="pm-k">显著性</span><span class="pm-v"><b>p='+p.p_value+'</b><span class="pm-s">'+(p.p_value<0.10?'显著':'不显著')+'</span></span></div>' +
+        '<div class="pr-metric"><span class="pm-k">按赔率应约</span><span class="pm-v"><b>'+p.expected_wins+' 胜</b><span class="pm-s">实际 '+p.wins+' · 偏差 z='+p.integrity_z+'</span></span></div>' +
+      '</div>' +
+      '<div class="pr-rows" style="margin-top:4px">近30天 命中 '+(p.recent30?p.recent30.hit_rate:0)+'% / 盈亏线 '+(p.recent30?p.recent30.required_rate:0)+'%（n='+(p.recent30?p.recent30.n:0)+'）</div>' + emptyNote +
       (spark ? '<div class="pr-spark">'+spark+'</div><div class="pr-rows" style="font-size:0.55rem">按月 edge 走势（绿=高于盈亏线）</div>' : '') +
       '<div class="pr-verdict">'+esc(p.verdict)+'</div>' +
     '</div>';
@@ -346,18 +428,20 @@ function renderPlayReview(review){
   var cards = review.plays.map(reviewCard).join('');
   var au = review.audit || {};
   var auditNote = '';
+  var auditWarn = false;
   if(au.decided){
     var cov = au.coverage || 0;
+    auditWarn = cov < 30;
     auditNote = '结算自检：已结算 '+au.decided+' 条，其中 '+au.checked+' 条有比分快照（覆盖 '+cov+'%）' +
       (au.mismatch ? '，<b style="color:var(--low)">'+au.mismatch+' 条与比分不符</b>' : '，0 条与比分不符') +
-      (cov < 30 ? '。覆盖率低说明历史结算无法回溯核对，只能等新样本累积后复核。' : '。');
+      (auditWarn ? '。覆盖率低说明历史结算无法回溯核对，只能等新样本累积后复核。' : '。');
   }
   return '<div class="pr-headline">玩法专业评估' +
       '<span style="font-weight:600;color:var(--text-muted);font-size:0.62rem">'+esc(review.headline||'')+'</span></div>' +
     '<div class="pr-method">读法：命中率必须高于「盈亏线」才可能盈利；括号内是 95% 置信区间，样本小则区间宽、结论不可靠。'+
       'p&lt;0.10 才认为偏离盈亏线不是运气；「按赔率应约 X 胜」是结算可信度自检——实际胜场远低于它时，先查结算与数据匹配，而不是怪模型。'+
       (review.period && review.period!=='all' ? '统计区间：'+esc(review.period) : '')+'</div>' +
-    (auditNote ? '<div class="pr-method" style="padding-top:0">'+auditNote+'</div>' : '') +
+    (auditNote ? '<div class="'+(auditWarn?'pr-method pr-warn':'pr-method')+'" style="padding-top:0">'+auditNote+'</div>' : '') +
     '<div class="pr-grid">'+cards+'</div>' +
     renderProbBands(review.prob_bands);
 }
@@ -369,20 +453,22 @@ function renderProbBands(bands){
     var ci = (b.hit_ci && b.hit_ci.length===2) ? ' <span style="color:var(--text-muted)">['+b.hit_ci[0]+','+b.hit_ci[1]+']</span>' : '';
     var edge = (b.edge_pp!=null) ? ((b.edge_pp>0?'+':'')+b.edge_pp.toFixed(1)+'pp') : '—';
     var color = (b.edge_pp!=null && b.edge_pp>0) ? 'var(--high)' : 'var(--low)';
-    return '<tr><td>'+esc(b.band)+'</td><td>'+b.n+'</td><td>'+hit+ci+'</td>' +
-      '<td>'+(b.required_rate!=null?b.required_rate.toFixed(1)+'%':'—')+'</td>' +
-      '<td style="color:'+color+'">'+edge+'</td>' +
-      '<td>'+(b.roi!=null?b.roi.toFixed(1)+'%':'—')+'</td>' +
-      '<td>'+(b.avg_odds!=null?b.avg_odds.toFixed(2):'—')+'</td></tr>';
+    return '<tr><td>'+esc(b.band)+'</td>' +
+      '<td data-label="样本">'+b.n+'</td>' +
+      '<td data-label="命中率"><span>'+hit+ci+'</span></td>' +
+      '<td data-label="盈亏线">'+(b.required_rate!=null?b.required_rate.toFixed(1)+'%':'—')+'</td>' +
+      '<td data-label="Edge" style="color:'+color+'">'+edge+'</td>' +
+      '<td data-label="ROI">'+(b.roi!=null?b.roi.toFixed(1)+'%':'—')+'</td>' +
+      '<td data-label="均价">'+(b.avg_odds!=null?b.avg_odds.toFixed(2):'—')+'</td></tr>';
   }).join('');
   return '<div class="pr-headline" style="margin-top:14px">按模型概率分档（1X2，排除估算）' +
     '<span style="font-weight:600;color:var(--text-muted);font-size:0.62rem">能不能把命中率做到 70%，看最高档这一行</span></div>' +
     '<div class="pr-method">读法：命中率要高于同档「盈亏线」（=平均 1/赔率）才有意义。' +
       '高概率档的赔率天然低，70% 命中率对应的公平赔率约 1.43；若最高档命中率仍在盈亏线以下，说明"提高胜率"要靠筛更严（少推），而不是靠换说法。</div>' +
-    '<div style="overflow-x:auto"><table class="m-table"><thead><tr><th>概率档</th><th>样本</th><th>命中率</th><th>盈亏线</th><th>Edge</th><th>ROI</th><th>均价</th></tr></thead><tbody>' +
+    '<div style="overflow-x:auto"><table class="pr-table"><thead><tr><th>概率档</th><th>样本</th><th>命中率</th><th>盈亏线</th><th>Edge</th><th>ROI</th><th>均价</th></tr></thead><tbody>' +
     rows + '</tbody></table></div>';
 }
-function renderBacktestPanel(s, review){
+function renderBacktestPanel(s, review, eq, cv){
   var c = document.getElementById('backtestContainer');
   var records = (s && s.records) || [];
   if(!s || (s.total_bets === 0 && records.length === 0)){
@@ -456,6 +542,7 @@ function renderBacktestPanel(s, review){
         <div class="bt-stat"><div class="num" style="font-size:1rem;font-weight:700;color:var(--text-muted)">${s.avg_odds||0}</div><div class="lab">平均赔率</div></div>
       </div>
       ${estNote}
+      ${renderEquity(eq, cv)}
       ${reviewHtml}
       ${pbHtml}
       <div class="bt-note">预测记录（${records.length}条，待结算 ${s.pending||0}）：</div>
