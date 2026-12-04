@@ -555,6 +555,7 @@ def analyze_data():
 
 
 def _analyze_data_impl():
+    _T0 = time.monotonic()
     data = request.get_json(silent=True) or {}
 
     # 路径1：竞彩官方数据直接分析
@@ -622,6 +623,7 @@ def _analyze_data_impl():
         # 外网接口在 PA 上可能长时间不返回（每个字段都是独立请求）。整段富化给一个总预算，
         # 超时就先用未富化的数据出结论——分析本身不依赖富化，富化只影响展示与少量先验，
         # 不能因为它让首页一直转圈。
+        logging.info('[an] 富化前 +%.1fs', time.monotonic() - _T0)
         _enrich_budget = float(os.environ.get('ENRICH_BUDGET_SEC', '4') or 4)
         _enr_meta = {'budget': _enrich_budget}
         try:
@@ -670,6 +672,7 @@ def _analyze_data_impl():
         except Exception:
             pass
 
+        logging.info('[an] 富化后 +%.1fs', time.monotonic() - _T0)
         # 赔率快照追踪：批量记录「初盘→即时」变动（一次读写，供模型与前端展示）
         try:
             from odds_tracker import track_many
