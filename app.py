@@ -7,7 +7,7 @@ import time
 import uuid
 from datetime import datetime
 
-from flask import Flask, jsonify, render_template, request
+from flask import Flask, jsonify, render_template, request, Response
 
 from config import Config
 from models import db
@@ -280,34 +280,26 @@ def settings_page():
 
 @app.route('/api/data')
 def get_data():
-    # 优先读内存缓存（定时任务预拉取），解决冷启动/多次请求性能问题
+    # 读接口的硬规则（2026-12-04）：请求线程里只做「取字节 + 返回」。
+    # 历史事故：请求里现场序列化 150KB payload / 同步抓上游，单 worker 被卡满
+    # 300 秒后 harakiri，整站表现为"一直在加载"。
+    try:
+        import cache as _cache_mod
+        raw = _cache_mod.snapshot_bytes()
+        if raw:
+            logging.info('[api/data] 快照直出 %d 字节', len(raw))
+            return Response(raw, mimetype='application/json')
+        logging.info('[api/data] 无快照，尝试内存缓存')
+    except Exception as e:
+        logging.warning('[api/data] 快照直出失败: %s', e)
+
     try:
         from cache import get_data as get_cached_data
         force = request.args.get('force', '').lower() == '1'
-        logging.info('[api/data] 进入 force=%s', force)
         payload = get_cached_data(force=force)
         if payload:
-            # 先量好体积再序列化：单 worker 上"序列化巨量 payload"同样是卡死源
-            try:
-                size = len(json.dumps(payload, ensure_ascii=False, default=str))
-            except Exception as e:
-                logging.warning('[api/data] payload 预序列化失败: %s', e)
-                size = -1
-            logging.info('[api/data] payload 就绪 size=%s matches=%s',
-                         size, len(payload.get('matches') or []))
-            t0 = time.monotonic()
-            resp = jsonify(payload)
-            logging.info('[api/data] jsonify 完成 用时 %.2fs', time.monotonic() - t0)
-            return resp
-        # 读不到内存缓存时先用磁盘快照兜底（构建中断/进程重启都不影响出数）
-        try:
-            from cache import load_snapshot
-            snap = load_snapshot()
-            if snap:
-                logging.info('[api/data] 使用磁盘快照 matches=%d', len(snap.get('matches') or []))
-                return jsonify(snap)
-        except Exception as e:
-            logging.warning('[api/data] 快照读取失败: %s', e)
+            logging.info('[api/data] 内存缓存出数 matches=%d', len(payload.get('matches') or []))
+            return jsonify(payload)
         # 冷启动还没建完：立刻回一个小响应，前端按 warming 重试。
         # 绝不在请求线程里同步抓上游——PA 免费版只有 1 个 worker，
         # 一个请求卡 15 秒就会让整站排队（表现为"网站一直在加载"）。
