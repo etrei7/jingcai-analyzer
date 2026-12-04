@@ -33,24 +33,25 @@ def check(name, cond, detail=''):
 
 
 def main():
+    os.environ['SKIP_WARMUP'] = '1'   # 预热线程会往缓存里写真实 payload，测试里必须关掉
     import app as app_mod
     import cache
 
     app = app_mod.app
     app.config['TESTING'] = True
 
-    # ---------- 1) 缓存单飞 ----------
-    orig_build = cache._build_payload_with_timeout
+    # ---------- 1) 缓存单飞（stale-while-revalidate + 冷启动不阻塞） ----------
+    orig_build = cache._build_payload
     cache._cache.clear()
     cache._release('build')
     calls = {'n': 0}
 
-    def slow_build(timeout=15):
+    def slow_build(timeout=None):
         calls['n'] += 1
         time.sleep(0.8)
-        return {'stats': {'source': '真实数据', 'total_matches': 1}, 'matches': []}
+        return {'stats': {'source': '真实数据', 'total_matches': 1}, 'matches': [], 'tag': 'built'}
 
-    cache._build_payload_with_timeout = slow_build
+    cache._build_payload = slow_build
     results = {}
 
     def worker(name):
@@ -65,33 +66,42 @@ def main():
     t2.join()
 
     check('并发只构建一次', calls['n'] == 1, 'builds=%d' % calls['n'])
-    check('两个请求都拿到数据', len(results) == 2 and all(r for r in results.values()))
+    # 冷启动最多等 _COLD_WAIT 秒：0.8s 的构建能在窗口内完成，两个请求都应拿到数据
+    check('冷启动窗口内两个请求都拿到数据',
+          all(r and r.get('tag') == 'built' for r in results.values()), repr(results)[:100])
 
-    # 租约释放后可以再次构建
-    cache._cache.clear()
-    cache.get_data()
-    check('租约释放后可重建', calls['n'] == 2, 'builds=%d' % calls['n'])
+    # 构建完成后再取一次：必须直接命中缓存，不再构建
+    again = cache.get_data()
+    check('构建完成后命中缓存', again and again.get('tag') == 'built' and calls['n'] == 1,
+          'builds=%d' % calls['n'])
 
-    # 没有缓存且别人正在构建时，第二个请求等待后复用结果
+    # 过期缓存：立即返回旧数据，同时后台刷新（不阻塞请求）
+    cache._cache['data']['ts'] = cache.now() - cache._CACHE_TTL - 10
+    t0 = time.time()
+    stale = cache.get_data()
+    cost = time.time() - t0
+    check('过期缓存立即返回旧数据', stale and stale.get('tag') == 'built' and cost < 0.5,
+          'cost=%.2fs' % cost)
+    time.sleep(1.2)
+    check('过期后后台触发了重建', calls['n'] == 2, 'builds=%d' % calls['n'])
+
+    # 冷启动超时：构建比 _COLD_WAIT 还慢时，请求必须"快速返回空"而不是干等
     cache._cache.clear()
     cache._release('build')
-    calls['n'] = 0
-    wait_results = {}
 
-    def slow_build2(timeout=15):
+    def very_slow(timeout=None):
         calls['n'] += 1
-        time.sleep(0.4)
-        return {'stats': {'source': '真实数据'}, 'matches': [], 'tag': 'built'}
+        time.sleep(3.5)
+        return {'stats': {'source': '真实数据'}, 'tag': 'late'}
 
-    cache._build_payload_with_timeout = slow_build2
-    th = threading.Thread(target=lambda: wait_results.setdefault('a', cache.get_data()))
-    th.start()
-    time.sleep(0.1)
-    got = cache.get_data()      # 应等待并复用
-    th.join()
-    check('等待者复用别人构建的结果', got.get('tag') == 'built', repr(got)[:80])
+    cache._build_payload = very_slow
+    t0 = time.time()
+    empty = cache.get_data()
+    cost = time.time() - t0
+    check('冷启动超时不阻塞请求', empty is None and cost < cache._COLD_WAIT + 1.0,
+          'cost=%.1fs got=%r' % (cost, empty))
 
-    cache._build_payload_with_timeout = orig_build
+    cache._build_payload = orig_build
 
     # ---------- 2) 异步回测任务 ----------
     client = app.test_client()
