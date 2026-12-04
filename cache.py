@@ -111,6 +111,32 @@ def now():
     return time.time()
 
 
+def _budget(fn, sec, label=''):
+    """在独立线程里跑一段可能很慢的外部调用，最多等 sec 秒。
+
+    PA 免费版只有一个 worker：payload 构建里任何一个"逐场打外网"的步骤
+    没有上限，就会把整站拖住（实测一次构建 45~80 秒，期间 /health 都超时）。
+    这里只保证"不无限等"，超时后线程继续跑完、就地写入的结果仍会被用到。
+    """
+    t0 = time.time()
+    done = {'ok': False}
+
+    def run():
+        try:
+            fn()
+            done['ok'] = True
+        except Exception as exc:
+            logger.warning('[cache] %s 失败: %s', label or '外部调用', exc)
+
+    th = threading.Thread(target=run, daemon=True, name='budget-%s' % (label or 'task'))
+    th.start()
+    th.join(sec)
+    if th.is_alive():
+        logger.warning('[cache] %s 超过 %.1fs，先继续（后台会自己跑完）', label or '外部调用', sec)
+    logger.info('[cache] %s 用时 %.1fs ok=%s', label or '外部调用', time.time() - t0, done['ok'])
+    return done['ok']
+
+
 def _build_payload():
     """从主/备数据源构建完整的分析 payload（与 app.get_data 逻辑一致，但集中在此）。
     说明：PythonAnywhere 服务器端直连 sporttery.cn 会 403（白名单限制），
@@ -144,30 +170,35 @@ def _build_payload():
 
     # API-Football 富化：补充基本面数据（排名/状态/主客场/净胜球），
     # 这些是最缺的高价值信号，用于高信心判断与预测。
+    # 逐场打外网且没有上限，必须给预算，否则一次构建能把单 worker 拖住一分钟。
     try:
         from api_football_client import match_row, enrich_form_data
-        injected = 0
-        for m in matches:
-            hrow, arow = match_row(m)
-            hd, ad = enrich_form_data(hrow, arow)
-            if not hd and not ad:
-                continue
-            # 直接注入到 match，供 analysis 的 _fundamental_pick 使用
-            if hd:
-                m['home_rank'] = m.get('home_rank') or hd.get('rank')
-                m['home_form'] = m.get('home_form') or hd.get('form') or ''
-                m['home_xgd'] = m.get('home_xgd') or hd.get('goals_diff')
-                m['home_played'] = m.get('home_played') or hd.get('played')
-                m.setdefault('_afb_home', hd)
-            if ad:
-                m['away_rank'] = m.get('away_rank') or ad.get('rank')
-                m['away_form'] = m.get('away_form') or ad.get('form') or ''
-                m['away_xgd'] = m.get('away_xgd') or ad.get('goals_diff')
-                m['away_played'] = m.get('away_played') or ad.get('played')
-                m.setdefault('_afb_away', ad)
-            injected += 1
-        if injected:
-            logger.info('[cache] API-Football 富化 %d 场基本面', injected)
+
+        def _afb():
+            injected = 0
+            for m in matches:
+                hrow, arow = match_row(m)
+                hd, ad = enrich_form_data(hrow, arow)
+                if not hd and not ad:
+                    continue
+                # 直接注入到 match，供 analysis 的 _fundamental_pick 使用
+                if hd:
+                    m['home_rank'] = m.get('home_rank') or hd.get('rank')
+                    m['home_form'] = m.get('home_form') or hd.get('form') or ''
+                    m['home_xgd'] = m.get('home_xgd') or hd.get('goals_diff')
+                    m['home_played'] = m.get('home_played') or hd.get('played')
+                    m.setdefault('_afb_home', hd)
+                if ad:
+                    m['away_rank'] = m.get('away_rank') or ad.get('rank')
+                    m['away_form'] = m.get('away_form') or ad.get('form') or ''
+                    m['away_xgd'] = m.get('away_xgd') or ad.get('goals_diff')
+                    m['away_played'] = m.get('away_played') or ad.get('played')
+                    m.setdefault('_afb_away', ad)
+                injected += 1
+            if injected:
+                logger.info('[cache] API-Football 富化 %d 场基本面', injected)
+
+        _budget(_afb, 3.0, 'API-Football 富化')
     except Exception as e:
         logger.warning('[cache] API-Football 富化失败: %s', e)
 
@@ -196,9 +227,10 @@ def _build_payload():
     except Exception as e:
         logger.warning('[cache] 国际赔率注入失败: %s', e)
     # 真实历史交锋 + 近况（从 Bzzoiro 已完赛事件计算，带缓存）
+    # 同样是逐场外网调用，给 6 秒预算：拿不到就先用现有数据出结论。
     try:
         from bizzoiro_client import fetch_h2h_and_form
-        fetch_h2h_and_form(matches)
+        _budget(lambda: fetch_h2h_and_form(matches), 6.0, '交锋/近况')
     except Exception as e:
         logger.warning('[cache] 交锋/近况注入失败: %s', e)
 
