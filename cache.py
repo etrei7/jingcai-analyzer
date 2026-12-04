@@ -23,6 +23,11 @@ _intl_lease_until = 0.0
 _INTL_LEASE = 120.0
 # 默认缓存有效期（秒）；竞彩官方赔率更新较快，适中TTL避免频繁重建
 _CACHE_TTL = 180
+# 冷启动时请求最多愿意等多久（秒）。PA 免费版只有一个 uWSGI worker：
+# 一个请求阻塞 15 秒，后面排队的每个请求都得陪跑 15 秒，浏览器并发四五个请求
+# 就会表现为「网站一直在加载」。所以宁可先返回 {"warming": true} 让前端重试，
+# 也不能让单 worker 的请求线程在外部 API 上干等。
+_COLD_WAIT = 2.5
 
 
 def _claim(which):
@@ -290,46 +295,96 @@ def _is_fallback(payload):
         return False
 
 
-def get_data(force=False, ttl=None):
-    """读取缓存数据；缓存过期或 force 时重建。
+def _spawn_build():
+    """起一个后台线程构建 payload；调用方必须已经持有 build 租约（_claim('build')）。
 
-    同一时刻只允许一个构建：用时间租约抢占（`_claim('build')`），拿不到租约时
-    有旧缓存就复用旧的、没有就短等一会儿（最多 3 秒），绝不让第二个请求也去
-    打外部 API —— 单 worker 上双构建会把两个请求一起拖死。
+    构建成功才写入缓存；降级 payload 不覆盖已有的真实缓存。线程结束后释放租约。
+    """
+    def work():
+        app_ctx = None
+        try:
+            from app import app as _app
+            app_ctx = _app.app_context()
+            app_ctx.push()
+        except Exception as _e:
+            logger.warning('[cache] 构建线程获取应用上下文失败: %s', _e)
+        try:
+            payload = _build_payload()
+            old = _cache.get('data')
+            if _is_fallback(payload) and old and not _is_fallback(old['payload']):
+                logger.warning('[cache] 后台构建降级，保留旧的真实缓存')
+            else:
+                _cache['data'] = {'ts': now(), 'payload': payload}
+                logger.info('[cache] 后台构建完成')
+        except Exception as e:
+            logger.warning('[cache] 后台构建失败: %s', e)
+        finally:
+            if app_ctx is not None:
+                try:
+                    app_ctx.pop()
+                except Exception:
+                    pass
+            _release('build')
+
+    threading.Thread(target=work, daemon=True, name='cache-build').start()
+
+
+def warm_async():
+    """进程启动时预热一次（由 app.py 的 warmup 线程调用），让首个访客不用等构建。"""
+    if _cache.get('data'):
+        return False
+    if not _claim('build'):
+        return False
+    _spawn_build()
+    logger.info('[cache] 启动预热已触发')
+    return True
+
+
+def get_data(force=False, ttl=None, max_wait=None):
+    """读取缓存数据。**任何情况下都不让请求线程长时间阻塞。**
+
+    三种情形：
+    1. 缓存新鲜 → 直接返回；
+    2. 有旧缓存但过期（或 force）→ 立即返回旧数据，同时后台刷新（stale-while-revalidate）；
+    3. 完全没缓存 → 触发后台构建，最多等 `max_wait`（默认 2.5 秒），还不行就返回 None，
+       由调用方回一个 {"warming": true} 让前端重试。
     """
     ttl = ttl if ttl is not None else _CACHE_TTL
+    max_wait = _COLD_WAIT if max_wait is None else max_wait
     cached = _cache.get('data')
-    if cached and (now() - cached['ts']) < ttl and not force:
+
+    if cached and not force and (now() - cached['ts']) < ttl:
         logger.info('[cache] 命中缓存 age=%.1fs', now() - cached['ts'])
         return cached['payload']
 
-    if not _claim('build'):
-        if cached:
-            logger.info('[cache] 构建进行中，复用旧缓存')
-            return cached['payload']
-        # 冷启动且别人正在建：等一下，避免同一个访问高峰把外部 API 打爆
-        for _ in range(6):
-            time.sleep(0.5)
-            c = _cache.get('data')
-            if c:
-                logger.info('[cache] 等待后拿到别人构建的缓存')
-                return c['payload']
-        logger.warning('[cache] 等待超时，本次请求自行构建')
-
-    logger.info('[cache] 重建数据（冷启动/过期）')
-    try:
-        payload = _build_payload_with_timeout()
-    finally:
-        _release('build')
-
-    cached = _cache.get('data')
-    # 本次构建降级为模拟数据、但存在较新的真实缓存 → 沿用旧缓存，避免展示假数据
-    if (_is_fallback(payload) and cached and not _is_fallback(cached['payload'])
-            and (now() - cached['ts']) < 1800):
-        logger.warning('[cache] 构建降级，沿用 %.0fs 前的真实缓存', now() - cached['ts'])
+    if cached and not force:
+        # 过期但可用：先给旧数据，后台更新。避免"刷新时用户盯着转圈"。
+        if _claim('build'):
+            _spawn_build()
+        logger.info('[cache] 返回旧缓存并后台刷新 age=%.1fs', now() - cached['ts'])
         return cached['payload']
-    _cache['data'] = {'ts': now(), 'payload': payload}
-    return payload
+
+    started = False
+    if _claim('build'):
+        _spawn_build()
+        started = True
+
+    deadline = time.monotonic() + max(0.0, max_wait)
+    while time.monotonic() < deadline:
+        time.sleep(0.2)
+        c = _cache.get('data')
+        if c:
+            logger.info('[cache] 冷启动等待 %.1fs 后拿到数据', max_wait - (deadline - time.monotonic()))
+            return c['payload']
+
+    c = _cache.get('data')
+    if c:
+        return c['payload']
+    if force and cached:
+        return cached['payload']
+    logger.warning('[cache] 冷启动未在 %.1fs 内完成（started=%s），本次返回空，前端将重试',
+                   max_wait, started)
+    return None
 
 
 def _build_payload_with_timeout(timeout=15):
