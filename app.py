@@ -687,47 +687,9 @@ def _analyze_data_impl():
             pass
 
         logging.info('[an] 赔率追踪后 +%.1fs', time.monotonic() - _T0)
-        # 国际盘口：用队名匹配到的 Bzzoiro 事件ID，从后台缓存注入（不阻塞请求）
-        try:
-            from cache import _intl_cache, _intl_lock, _refresh_intl_async
-            with _intl_lock:
-                for m in matches:
-                    eid = str(m.get('bz_event_id', '') or '')
-                    if eid and eid in _intl_cache:
-                        m['intl_odds'] = _intl_cache[eid]
-                        if _intl_cache[eid].get('movement'):
-                            m['odds_movement'] = _intl_cache[eid]['movement']
-            _refresh_intl_async([x for x in matches if x.get('bz_event_id')])
-            # 竞彩 vs 国际：归一化隐含概率差（>0 表示该结果竞彩赔率相对更划算）
-            for m in matches:
-                io = m.get('intl_odds')
-                if not io:
-                    continue
-                best = io.get('best', {})
-                jc = {'home': m.get('win_odds'), 'draw': m.get('draw_odds'), 'away': m.get('lose_odds')}
-                if not all(best.get(k) for k in ('home', 'draw', 'away')):
-                    continue
-                if not all(jc[k] for k in ('home', 'draw', 'away')):
-                    continue
-                s_jc = sum(1.0 / jc[k] for k in jc)
-                s_mkt = sum(1.0 / best[k] for k in ('home', 'draw', 'away'))
-                if s_jc <= 0 or s_mkt <= 0:
-                    continue
-                edges = {k: round(((1.0 / best[k]) / s_mkt - (1.0 / jc[k]) / s_jc) * 100, 1)
-                         for k in ('home', 'draw', 'away')}
-                # 合理性校验：与竞彩差异过大（>25pp）多为事件错配，不采用国际盘
-                if max(abs(edges['home']), abs(edges['draw']), abs(edges['away'])) > 25:
-                    continue
-                m['intl_value'] = {
-                    'edges': edges,
-                    'edge_home': edges['home'], 'edge_draw': edges['draw'], 'edge_away': edges['away'],
-                    'jc_overround': round((s_jc - 1) * 100, 1),
-                    'mkt_overround': round((s_mkt - 1) * 100, 1),
-                }
-        except Exception:
-            pass
-
-        logging.info('[an] 国际盘后 +%.1fs', time.monotonic() - _T0)
+        # 国际盘口注入已移到 cache 侧（payload 构建时就注入 intl_odds）。
+        # 2026-12-04：这里原来 import 了一个已删除的 _intl_lock 并在 with 里阻塞，
+        # 导致 /api/analyze 永久挂起、单 worker 被 harakiri —— 整段删掉。
         source = '竞彩官方'
         # 结合 Bzzoiro 备用源：把 Bzzoiro 预测（期望进球/概率/信心）按 bz_event_id 映射到竞彩场次
         pred_map = {}
