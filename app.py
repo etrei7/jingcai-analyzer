@@ -7,7 +7,7 @@ import time
 import uuid
 from datetime import datetime
 
-from flask import Flask, jsonify, render_template, request, Response
+from flask import Flask, jsonify, render_template, request, Response, send_file
 
 from config import Config
 from models import db
@@ -93,7 +93,7 @@ def _lazy_maintenance():
     """免费版 PA 没有 Scheduled Tasks：借访问触发补跑结算/资讯（见 maintenance.py）。
     只挂在只读页面入口上，POST 写入路径不受影响，且内部有间隔与并发保护。"""
     request._dsh_t0 = time.monotonic()
-    if request.method != 'GET' or request.path not in ('/', '/api/data'):
+    if request.method != 'GET' or request.path not in ('/',):
         return None
     try:
         import maintenance
@@ -280,179 +280,33 @@ def settings_page():
 
 @app.route('/api/data')
 def get_data():
-    logging.info('[api/data] hit')
-    # 读接口的硬规则（2026-12-04）：请求线程里只做「取字节 + 返回」。
-    # 历史事故：请求里现场序列化 150KB payload / 同步抓上游，单 worker 被卡满
-    # 300 秒后 harakiri，整站表现为"一直在加载"。
+    """只读接口：直接把磁盘快照流出去，别的一律不做。
+
+    2026-12-04 事故复盘：这个路由里只要出现"缓存构建 / 现场序列化 / 同步抓上游"
+    任意一件事，PA 免费版那唯一的 worker 就会被卡住，300 秒后 harakiri，
+    全站表现为"一直在加载"。所以现在这里只有三步：
+    1) 找 instance/payload.json；2) send_file 流式返回；3) 没有就立刻回 warming。
+    """
     try:
-        import cache as _cache_mod
-        raw = _cache_mod.snapshot_bytes()
-        if raw:
-            logging.info('[api/data] 快照直出 %d 字节', len(raw))
-            return Response(raw, mimetype='application/json')
-        logging.info('[api/data] 无快照，尝试内存缓存')
-    except Exception as e:
-        logging.warning('[api/data] 快照直出失败: %s', e)
-
-    try:
-        from cache import get_data as get_cached_data
-        force = request.args.get('force', '').lower() == '1'
-        payload = get_cached_data(force=force)
-        if payload:
-            logging.info('[api/data] 内存缓存出数 matches=%d', len(payload.get('matches') or []))
-            return jsonify(payload)
-        # 冷启动还没建完：立刻回一个小响应，前端按 warming 重试。
-        # 绝不在请求线程里同步抓上游——PA 免费版只有 1 个 worker，
-        # 一个请求卡 15 秒就会让整站排队（表现为"网站一直在加载"）。
-        return jsonify({
-            'success': True,
-            'warming': True,
-            'matches': [],
-            'recommendations': [],
-            'total_goals_recs': [],
-            'value_recs': [],
-            'parlays': [],
-            'stats': {'source': '正在预热', 'data_priority': 'warming'},
-            'retry_after_ms': 2500,
-            'note': '数据正在后台准备，请稍候（页面会自动重试）',
-        })
-    except Exception as e:
-        logging.warning('[API] 缓存读取失败，降级直连: %s', e)
-        # 注意：这里绝不回落到"请求线程里同步抓上游"。曾经这样做，
-        # 结果单 worker 被卡满 300 秒、被 harakiri，整站表现为打不开。
-        return jsonify({
-            'success': False,
-            'warming': True,
-            'matches': [],
-            'service': 'warming',
-            'retry_after_ms': 3000,
-            'error': '数据还在准备，请稍后重试',
-        })
-    matches = []
-    source = ''
-
-    # 优先：竞彩官方 API（真实场单 + 赔率）
-    try:
-        from jingcai_scraper import fetch_jingcai_matches
-        matches = fetch_jingcai_matches()
-        if matches and len(matches) >= 3:
-            source = '竞彩官方'
-            data_priority = 'primary'
-            data_note = '主数据源：中国体育彩票官方赔率'
-            logging.info('[API] 竞彩官方 %d 场', len(matches))
-    except Exception:
-        pass
-
-    # 次选：Bzzoiro API
-    if not matches or len(matches) < 3:
-        data_priority = 'secondary'
-        data_note = '备用源：Bzzoiro 第三方数据（竞彩官方API不可用）'
-        try:
-            from bizzoiro_client import fetch_events
-            matches = fetch_events(limit=15)
-            if matches and len(matches) >= 3:
-                source = 'Bzzoiro API'
-                logging.info('[API] Bzzoiro %d 场', len(matches))
-        except Exception:
-            matches = []
-
-    # 最后：模拟数据
-    if not matches or len(matches) < 3:
-        matches = generate_mock_matches(12)
-        source = '模拟数据'
-        data_priority = 'fallback'
-        data_note = '降级源：模拟数据（所有外部API不可用）'
-
-    # 附加数据（standings + predictions 仅 Bzzoiro 模式有效）
-    standings = {}
-    predictions = {}
-    if source == 'Bzzoiro API':
-        try:
-            from bizzoiro_client import fetch_standings_for_matches, fetch_predictions
-            standings = fetch_standings_for_matches(matches)
-            predictions = fetch_predictions()
-        except Exception:
-            pass
-        try:
-            from bizzoiro_client import fetch_h2h_and_form
-            fetch_h2h_and_form(matches)
-        except Exception:
-            pass
-
-    analyzed = analyze_matches(matches, standings, predictions)
-    _apply_post_analyze(analyzed)
-
-    # 联赛排名增强：用 thesportsdb(备选 Bzzoiro) 填充每场 home_rank/away_rank
-    try:
-        from rankings import enhance_matches
-        enhance_matches(analyzed)
-    except Exception as e:
-        logging.warning('[API] 排名增强失败: %s', e)
-
-    recommendations = generate_parlay_recommendations(analyzed)
-    total_goals_recs = generate_total_goals_recommendations(analyzed)
-    try:
-        from value_engine import generate_value_recommendations
-        value_recs = generate_value_recommendations(analyzed)
-    except Exception:
-        value_recs = []
-
-    # 仅真实数据源（竞彩官方 / Bzzoiro）写入历史，模拟数据不污染战绩
-    if source in ('竞彩官方', 'Bzzoiro API'):
-        try:
-            save_predictions(analyzed)
-        except Exception:
-            pass
-    # 回测/串关只统计竞彩官方开售场次（不记录体彩不开的 Bzzoiro 场次）
-    if source == '竞彩官方':
-        _record_parlays_safe(recommendations, source)
-        try:
-            from data_pipeline import record_jingcai_plays
-            record_jingcai_plays(analyzed)
-        except Exception as e:
-            logging.warning('[API] jingcai backtest record failed: %s', e)
-        try:
-            from value_engine import record_value_picks
-            record_value_picks(analyzed)
-        except Exception as e:
-            logging.warning('[API] value record failed: %s', e)
-    history_stats = get_stats()
-    # 推荐闸门：历史评估已否定（pause）或不可投注（估算赔率）的玩法不进推荐列表。
-    # 顺序先记录回测（保留证据）再过滤展示，避免"过滤后不记录"导致证据丢失。
-    policy_info = None
-    try:
-        from reco_policy import apply_policy
-        recommendations, total_goals_recs, value_recs, policy_info = apply_policy(
-            recommendations, total_goals_recs, value_recs)
-    except Exception as e:
-        logging.warning('[API] 推荐闸门失败（按原样展示）: %s', e)
-    try:
-        from daily_report import build_report
-        daily_report = build_report(analyzed, recommendations, value_recs,
-                                    {'source': source}, policy=policy_info)
-    except Exception as e:
-        logging.warning('[API] daily_report failed: %s', e)
-        daily_report = None
-
+        path = os.path.join(app.instance_path, 'payload.json')
+        if os.path.exists(path) and os.path.getsize(path) > 2:
+            return send_file(path, mimetype='application/json', max_age=0)
+    except Exception as e:  # 读文件都失败就退回 warming，绝不重试构建
+        logging.warning('[api/data] 快照读取失败: %s', e)
     return jsonify({
-        'policy': policy_info,
-        'matches': analyzed,
-        'recommendations': recommendations,
-        'total_goals_recs': total_goals_recs,
-        'value_recs': value_recs,
-        'daily_report': daily_report,
-        'edge_board': _edge_board_safe(analyzed),
-        'hit_board': _hit_board_safe(analyzed),
-        'history_stats': history_stats,
-        'stats': {
-            'total_matches': len(analyzed),
-            'update_time': datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
-            'source': source,
-            'data_priority': data_priority,
-            'data_note': data_note,
-        }
+        'success': True,
+        'warming': True,
+        'matches': [],
+        'recommendations': [],
+        'total_goals_recs': [],
+        'value_recs': [],
+        'parlays': [],
+        'stats': {'source': '正在预热', 'data_priority': 'warming'},
+        'retry_after_ms': 2500,
+        'note': '数据正在后台准备，请稍候（页面会自动重试）',
     })
-    # /api/data end
+
+# /api/data end
 
 
 @app.route('/api/cache-refresh')
