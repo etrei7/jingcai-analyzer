@@ -280,6 +280,7 @@ def settings_page():
 
 @app.route('/api/data')
 def get_data():
+    logging.info('[api/data] hit')
     # 读接口的硬规则（2026-12-04）：请求线程里只做「取字节 + 返回」。
     # 历史事故：请求里现场序列化 150KB payload / 同步抓上游，单 worker 被卡满
     # 300 秒后 harakiri，整站表现为"一直在加载"。
