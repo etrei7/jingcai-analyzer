@@ -2,7 +2,9 @@
 解决 PythonAnywhere 免费版访问慢、冷启动卡顿的问题。
 竞彩官方数据优先级最高，Bzzoiro 兜底。数据逻辑（分析、渲染、保存）不变，仅做结果缓存。
 """
+import json
 import logging
+import os
 import threading
 import time
 from datetime import datetime
@@ -11,6 +13,8 @@ logger = logging.getLogger(__name__)
 
 # 全局缓存
 _cache = {}
+# 磁盘快照的内存副本：(mtime, size) -> bytes
+_snap_memo = None
 # 单飞用「时间租约」而不是 threading.Lock：PA 用 fork 起 worker，模块级锁一旦在
 # 父进程/导入期被持有，子进程会继承一个"永远上锁"的互斥量（bizzoiro_client 的
 # 富化死锁就是这么来的）。租约是纯数据，fork 后最多多构建一次，不会永久阻塞。
@@ -142,6 +146,35 @@ def load_snapshot(max_age=None):
         if max_age is not None and (now() - float(data.get('ts') or 0)) > max_age:
             return None
         return data['payload']
+    except Exception:
+        return None
+
+
+def snapshot_bytes(max_age=None):
+    """直接返回快照文件的原始字节（连同 mtime 做一次内存缓存）。
+
+    请求端只做一次磁盘读/加一层内存引用，不碰任何序列化与业务对象：
+    PA 免费版只有一个 worker，任何一次"卡住的 jsonify"都会把整站拖死。
+    """
+    global _snap_memo
+    try:
+        path = _snapshot_path()
+        st = os.stat(path)
+        key = (st.st_mtime, st.st_size)
+        memo = _snap_memo
+        if memo and memo[0] == key:
+            return memo[1]
+        with open(path, 'rb') as fh:
+            raw = fh.read()
+        if max_age is not None:
+            try:
+                meta = json.loads(raw.decode('utf-8'))
+                if (now() - float(meta.get('ts') or 0)) > max_age:
+                    return None
+            except Exception:
+                return None
+        _snap_memo = (key, raw)
+        return raw
     except Exception:
         return None
 
