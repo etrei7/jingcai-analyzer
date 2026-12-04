@@ -2,6 +2,7 @@ import logging
 import os
 import secrets
 import threading
+import time
 import uuid
 from datetime import datetime
 
@@ -72,6 +73,7 @@ _start_watchdog()
 def _lazy_maintenance():
     """免费版 PA 没有 Scheduled Tasks：借访问触发补跑结算/资讯（见 maintenance.py）。
     只挂在只读页面入口上，POST 写入路径不受影响，且内部有间隔与并发保护。"""
+    request._dsh_t0 = time.monotonic()
     if request.method != 'GET' or request.path not in ('/', '/api/data'):
         return None
     try:
@@ -80,6 +82,24 @@ def _lazy_maintenance():
     except Exception as e:  # 维护失败绝不影响正常请求
         logging.warning('[维护] 触发失败: %s', e)
     return None
+
+
+@app.after_request
+def _log_slow_request(resp):
+    """慢请求日志：单 worker 站点上，一个 5 秒以上的请求就是全站卡顿的头号嫌疑。
+
+    把 path 与耗时写进 server.log，事后不用猜是哪个接口把 worker 占住了。
+    """
+    try:
+        t0 = getattr(request, '_dsh_t0', None)
+        if t0 is not None:
+            cost = time.monotonic() - t0
+            if cost >= 5.0:
+                logging.warning('[slow] %s %s -> %s 用时 %.1fs', request.method,
+                                request.full_path[:120], resp.status_code, cost)
+    except Exception:
+        pass
+    return resp
 
 
 def _migrate_bt_bets():
@@ -246,9 +266,23 @@ def get_data():
         from cache import get_data as get_cached_data
         force = request.args.get('force', '').lower() == '1'
         payload = get_cached_data(force=force)
-        if payload and payload.get('stats', {}).get('source') != '模拟数据 (数据源超时)':
+        if payload:
             return jsonify(payload)
-        logging.warning('[API] 缓存失效或为模拟数据，重新构建')
+        # 冷启动还没建完：立刻回一个小响应，前端按 warming 重试。
+        # 绝不在请求线程里同步抓上游——PA 免费版只有 1 个 worker，
+        # 一个请求卡 15 秒就会让整站排队（表现为"网站一直在加载"）。
+        return jsonify({
+            'success': True,
+            'warming': True,
+            'matches': [],
+            'recommendations': [],
+            'total_goals_recs': [],
+            'value_recs': [],
+            'parlays': [],
+            'stats': {'source': '正在预热', 'data_priority': 'warming'},
+            'retry_after_ms': 2500,
+            'note': '数据正在后台准备，请稍候（页面会自动重试）',
+        })
     except Exception as e:
         logging.warning('[API] 缓存读取失败，降级直连: %s', e)
     matches = []
@@ -691,7 +725,7 @@ def _analyze_data_impl():
         # 外网接口在 PA 上可能长时间不返回（每个字段都是独立请求）。整段富化给一个总预算，
         # 超时就先用未富化的数据出结论——分析本身不依赖富化，富化只影响展示与少量先验，
         # 不能因为它让首页一直转圈。
-        _enrich_budget = float(os.environ.get('ENRICH_BUDGET_SEC', '20') or 20)
+        _enrich_budget = float(os.environ.get('ENRICH_BUDGET_SEC', '4') or 4)
         _enr_meta = {'budget': _enrich_budget}
         try:
             import copy as _copy
@@ -704,10 +738,17 @@ def _analyze_data_impl():
                 try:
                     import bizzoiro_client as _bz
                     _enr_meta['cache_len'] = len(_bz._enrich_events_cache.get('list') or [])
+                    # 赛事列表没缓存时，匹配必然 0 场，再逐场打 h2h 只是白烧预算，
+                    # 而单 worker 上这段预算就是全站排队时间——直接跳过。
+                    if not _bz._enrich_events_cache.get('list'):
+                        _enr_meta['skipped'] = 'no_event_cache'
+                        return _ms
                     _ms, _n = _bz.enrich_jingcai_matches(_ms)
                     _enr_meta['matched'] = _n
                 except Exception as _e:
                     _enr_meta['err'] = str(_e)[:120]
+                if _enr_meta.get('skipped'):
+                    return _ms
                 try:
                     from bizzoiro_client import fetch_h2h_and_form
                     fetch_h2h_and_form(_ms)
@@ -1566,9 +1607,26 @@ def _warm_enrich_events():
         logging.warning('[warmup] 富化列表恢复失败: %s', e)
 
 
+def _warm_payload():
+    """启动时后台预构建一次 /api/data 的 payload。
+
+    PA 免费版只有 1 个 uWSGI worker，冷启动时让请求线程去等构建，
+    会把整站排成一队。这里先在建线程里把缓存填好，首个访客直接命中。
+    """
+    if str(os.environ.get('SKIP_WARMUP', '0')).lower() in ('1', 'true', 'yes'):
+        return
+    try:
+        import cache as _cache
+        with app.app_context():
+            _cache.warm_async()
+    except Exception as e:
+        logging.warning('[warmup] payload 预热失败: %s', e)
+
+
 try:
     import threading as _threading
     _threading.Thread(target=_warm_enrich_events, daemon=True, name='warm-enrich').start()
+    _threading.Thread(target=_warm_payload, daemon=True, name='warm-payload').start()
 except Exception:
     pass
 
