@@ -1,4 +1,5 @@
 import logging
+import json
 import os
 import secrets
 import threading
@@ -283,9 +284,30 @@ def get_data():
     try:
         from cache import get_data as get_cached_data
         force = request.args.get('force', '').lower() == '1'
+        logging.info('[api/data] 进入 force=%s', force)
         payload = get_cached_data(force=force)
         if payload:
-            return jsonify(payload)
+            # 先量好体积再序列化：单 worker 上"序列化巨量 payload"同样是卡死源
+            try:
+                size = len(json.dumps(payload, ensure_ascii=False, default=str))
+            except Exception as e:
+                logging.warning('[api/data] payload 预序列化失败: %s', e)
+                size = -1
+            logging.info('[api/data] payload 就绪 size=%s matches=%s',
+                         size, len(payload.get('matches') or []))
+            t0 = time.monotonic()
+            resp = jsonify(payload)
+            logging.info('[api/data] jsonify 完成 用时 %.2fs', time.monotonic() - t0)
+            return resp
+        # 读不到内存缓存时先用磁盘快照兜底（构建中断/进程重启都不影响出数）
+        try:
+            from cache import load_snapshot
+            snap = load_snapshot()
+            if snap:
+                logging.info('[api/data] 使用磁盘快照 matches=%d', len(snap.get('matches') or []))
+                return jsonify(snap)
+        except Exception as e:
+            logging.warning('[api/data] 快照读取失败: %s', e)
         # 冷启动还没建完：立刻回一个小响应，前端按 warming 重试。
         # 绝不在请求线程里同步抓上游——PA 免费版只有 1 个 worker，
         # 一个请求卡 15 秒就会让整站排队（表现为"网站一直在加载"）。
@@ -303,6 +325,16 @@ def get_data():
         })
     except Exception as e:
         logging.warning('[API] 缓存读取失败，降级直连: %s', e)
+        # 注意：这里绝不回落到"请求线程里同步抓上游"。曾经这样做，
+        # 结果单 worker 被卡满 300 秒、被 harakiri，整站表现为打不开。
+        return jsonify({
+            'success': False,
+            'warming': True,
+            'matches': [],
+            'service': 'warming',
+            'retry_after_ms': 3000,
+            'error': '数据还在准备，请稍后重试',
+        })
     matches = []
     source = ''
 
