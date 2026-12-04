@@ -374,3 +374,26 @@ python preflight_push.py --files app.py,analysis.py,AGENTS.md
   不要在这个接口里现算——构建数据集要联网拉上千场比分。
 - 回归：`tools/test_http_client.py`（HTTP 重试，runtime python 跑不了 requests，用 venv）、
   `tools/test_cache_job.py`（缓存单飞 + 异步任务 + model-calib，venv 跑）。
+
+## 单 worker 铁律（2026-12-04，事故后追加）
+
+PythonAnywhere 免费版 webapp **只有一个 uWSGI worker**（日志 `spawned uWSGI worker 1 (pid: N, cores: 1)`）。
+一个请求卡住 = 全站排队 300 秒 → harakiri 杀 worker → 用户看到"网站一直在加载"。
+
+硬性约束：
+
+1. **请求线程里只做轻活**：读内存/读文件 + 返回。禁止在请求里：现场序列化大 payload、
+   同步抓上游、构建缓存、拟合模型、跑上千条结算。
+2. **`/api/data` 只许 `send_file(instance/payload.json)`**。快照由后台构建线程用
+   `atomic_json.dump` 写好；没有快照就立刻回 `warming`，绝不回落到"同步抓上游"。
+   历史事故就是这个回落路径把整站拖死的。
+3. **禁止模块级 `threading.Lock`**（PA 用 fork 起 worker，子进程会继承已上锁的互斥量，
+   之后所有 `with lock:` 永久阻塞）。单飞一律用时间租约（见 `cache._claim/_release`）。
+4. **长任务必须带超时且 `shutdown(wait=False)`**：`ThreadPoolExecutor` 用
+   `fut.result(timeout=…)`，超时后 `_ex.shutdown(wait=False)`，否则 `with` 退出会等线程跑完。
+5. **`/api/analyze` 的阶段标记**：日志里有 `[an] 富化前/富化后/赔率追踪后/…` 的
+   `+x.xs`，出问题先看这份时间线定位是哪一段。`ENRICH_BUDGET_SEC` 默认 **4** 秒。
+6. 目标：任何页面/接口 p95 < 8 秒。超过就说明又把活放回请求线程了。
+
+排查入口：`/health`（`maintenance.last_run`、`enrich`、`bizzoiro`）、
+`var/log/…error.log` 里的 `[an]` 与 `[slow]`（≥5 秒的请求会打一条 `[slow]`）。
