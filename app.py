@@ -44,24 +44,42 @@ _RUN_JOBS = {}
 
 
 def _start_watchdog():
-    """实例目录出现 WATCHDOG 文件时，周期性把所有线程栈打到日志。
+    """实例目录出现 WATCHDOG 文件时，周期性把所有线程栈写进 instance/stacks.txt。
 
-    单 worker 站点最难受的故障是"整站卡住但不报错"——没有栈就只能猜。
-    写 instance/WATCHDOG（内容是秒数，默认 25）再访问一次首页即可开启，
-    删掉文件并 reload 关闭。
+    为什么不用 faulthandler：PA 会把 stderr 的每一行拆成独立的日志行，
+    栈信息被拆成"File / 路径 / , line / 12 / in / foo"这种碎片，根本没法读。
+    这里自己遍历 sys._current_frames() 并格式化，直接落盘，一次读全。
     """
     try:
-        import faulthandler
         path = os.path.join(app.instance_path, 'WATCHDOG')
         if not os.path.exists(path):
             return
         try:
             with open(path, 'r', encoding='utf-8') as fh:
-                sec = int((fh.read() or '').strip() or 25)
+                sec = int((fh.read() or '').strip() or 20)
         except Exception:
-            sec = 25
-        faulthandler.dump_traceback_later(max(5, min(sec, 300)), repeat=True, exit=False)
-        logging.warning('[watchdog] 已开启：每 %ds 打印全部线程栈到日志', sec)
+            sec = 20
+        sec = max(5, min(sec, 300))
+        out = os.path.join(app.instance_path, 'stacks.txt')
+
+        def loop():
+            import sys
+            import traceback
+            import time as _t
+            while True:
+                _t.sleep(sec)
+                try:
+                    chunks = ['===== %s =====' % datetime.now().strftime('%H:%M:%S')]
+                    for tid, frame in list(sys._current_frames().items()):
+                        chunks.append('--- thread %s ---' % tid)
+                        chunks.extend(''.join(traceback.format_stack(frame)).rstrip().splitlines())
+                    with open(out, 'a', encoding='utf-8') as fh:
+                        fh.write('\n'.join(chunks) + '\n')
+                except Exception:
+                    pass
+
+        threading.Thread(target=loop, daemon=True, name='watchdog').start()
+        logging.warning('[watchdog] 已开启：每 %ds 写线程栈到 %s', sec, out)
     except Exception as exc:  # 诊断代码绝不影响启动
         logging.warning('[watchdog] 启动失败: %s', exc)
 
