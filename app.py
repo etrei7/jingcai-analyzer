@@ -686,6 +686,7 @@ def _analyze_data_impl():
         except Exception:
             pass
 
+        logging.info('[an] 赔率追踪后 +%.1fs', time.monotonic() - _T0)
         # 国际盘口：用队名匹配到的 Bzzoiro 事件ID，从后台缓存注入（不阻塞请求）
         try:
             from cache import _intl_cache, _intl_lock, _refresh_intl_async
@@ -726,6 +727,7 @@ def _analyze_data_impl():
         except Exception:
             pass
 
+        logging.info('[an] 国际盘后 +%.1fs', time.monotonic() - _T0)
         source = '竞彩官方'
         # 结合 Bzzoiro 备用源：把 Bzzoiro 预测（期望进球/概率/信心）按 bz_event_id 映射到竞彩场次
         pred_map = {}
@@ -739,15 +741,21 @@ def _analyze_data_impl():
                     pred_map[key] = _preds[eid]
         except Exception as e:
             logging.warning('[API] bzzoiro predictions merge failed: %s', e)
+        logging.info('[an] 预测合并后 +%.1fs', time.monotonic() - _T0)
         analyzed = analyze_matches(matches, None, pred_map)
+        logging.info('[an] analyze_matches 后 +%.1fs', time.monotonic() - _T0)
         # 注：不在竞彩热路径调用 rankings.enhance_matches（thesportsdb 每联赛 12s 超时，
         # 60 场×20 联赛会打满单 worker）。排名由 Bzzoiro enrich_jingcai_matches 提供。
         _apply_post_analyze(analyzed)
+        logging.info('[an] post_analyze 后 +%.1fs', time.monotonic() - _T0)
         recommendations = generate_parlay_recommendations(analyzed)
+        logging.info('[an] 串关后 +%.1fs', time.monotonic() - _T0)
         total_goals_recs = generate_total_goals_recommendations(analyzed)
         try: save_predictions(analyzed)
         except Exception: pass
+        logging.info('[an] 存预测后 +%.1fs', time.monotonic() - _T0)
         _record_parlays_safe(recommendations, '竞彩官方')
+        logging.info('[an] 记录串关后 +%.1fs', time.monotonic() - _T0)
         try:
             from data_pipeline import record_jingcai_plays
             record_jingcai_plays(analyzed)
@@ -760,6 +768,7 @@ def _analyze_data_impl():
         except Exception as e:
             logging.warning('[API] value record failed: %s', e)
             value_recs = []
+        logging.info('[an] 回测/价值入库后 +%.1fs', time.monotonic() - _T0)
         policy_info = None
         try:
             from reco_policy import apply_policy
@@ -774,6 +783,7 @@ def _analyze_data_impl():
         except Exception as e:
             logging.warning('[API] daily_report failed: %s', e)
             daily_report = None
+        logging.info('[an] 报告生成后 +%.1fs', time.monotonic() - _T0)
         return jsonify({
             'policy': policy_info,
             'enrich': _enr_meta,
