@@ -107,6 +107,45 @@ def _refresh_intl_async(matches):
     threading.Thread(target=work, daemon=True).start()
 
 
+def _snapshot_path():
+    """payload 的磁盘快照路径（instance/payload.json）。
+
+    为什么要有磁盘快照：PA 免费版单 worker 一旦在请求里卡住，harakiri 会直接
+    杀掉整个 worker（整站 502/超时）。把最近一次成功的 payload 落盘后，
+    请求端只读文件即可，构建失败/进程重启都不会让接口悬在那里。
+    """
+    try:
+        from flask import current_app
+        return os.path.join(current_app.instance_path, 'payload.json')
+    except Exception:
+        return os.path.join(os.path.dirname(os.path.abspath(__file__)), 'instance', 'payload.json')
+
+
+def _save_snapshot(payload):
+    try:
+        import atomic_json
+        path = _snapshot_path()
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        atomic_json.dump(path, {'ts': now(), 'payload': payload})
+    except Exception as e:
+        logger.warning('[cache] 快照写入失败: %s', e)
+
+
+def load_snapshot(max_age=None):
+    """读磁盘快照；max_age 为空表示不限制新鲜度。"""
+    try:
+        path = _snapshot_path()
+        with open(path, 'r', encoding='utf-8') as fh:
+            data = json.load(fh)
+        if not isinstance(data, dict) or not data.get('payload'):
+            return None
+        if max_age is not None and (now() - float(data.get('ts') or 0)) > max_age:
+            return None
+        return data['payload']
+    except Exception:
+        return None
+
+
 def now():
     return time.time()
 
@@ -348,6 +387,8 @@ def _spawn_build():
             else:
                 _cache['data'] = {'ts': now(), 'payload': payload}
                 logger.info('[cache] 后台构建完成')
+                # 落一份磁盘快照：请求端在内存缓存缺失/进程重启后也能立刻出数
+                _save_snapshot(payload)
         except Exception as e:
             logger.warning('[cache] 后台构建失败: %s', e)
         finally:
