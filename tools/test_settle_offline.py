@@ -25,7 +25,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 PROJECT = os.path.dirname(HERE)
 sys.path.insert(0, PROJECT)
 
-TMPDB = os.environ.get('JINGCAI_TMP_DB') or r'C:\Users\HP\Documents\deepseek-harness\default-workspace\tmp_settle_test.db'
+import tempfile
+TMPDB = os.environ.get('JINGCAI_TMP_DB') or os.path.join(tempfile.gettempdir(), 'jingcai_tmp_settle.db')
 for _p in (TMPDB, TMPDB + '-journal'):
     if os.path.exists(_p):
         os.remove(_p)
@@ -67,6 +68,18 @@ def main():
     check('超出窗口的候选被排除', dp._pick_by_date([far], base + timedelta(days=30)) is far)
     check('多候选且无日期信息则放弃', dp._pick_by_date([{}, {}], base) is None)
 
+    print('[1b] _settle_window 日期窗口')
+    _wnow = datetime(2026, 12, 21, 4, 0, tzinfo=timezone.utc)
+    class _B(object):
+        def __init__(self, ca):
+            self.created_at = ca
+    _w1 = dp._settle_window([_B(datetime(2026, 12, 8, 12, 0)), _B(datetime(2026, 12, 15, 3, 0))], now=_wnow)
+    check('窗口 = 最早注单创建日-2天 .. 最晚注单创建日+2天', _w1 == ('2026-12-06', '2026-12-17'), _w1)
+    _w2 = dp._settle_window([], now=_wnow)
+    check('无待结算回退近 7 天', _w2 == ('2026-12-14', '2026-12-21'), _w2)
+    _w3 = dp._settle_window([_B(datetime(2026, 1, 1, 0, 0))], now=_wnow)
+    check('窗口不超过 max_days 上限', _w3[0] == '2026-11-06', _w3)
+
     print('[2] settle_finished 端到端')
     now = datetime.now(timezone.utc).replace(tzinfo=None)
     today_ev = {
@@ -106,8 +119,18 @@ def main():
         db.session.commit()
 
         bz.API_KEY = 'offline-test'
-        bz.fetch_finished_events = lambda: [today_ev, old_ev, amb_a, amb_b, upcoming_ev]
+        _win_calls = []
+        def _fake_ff(**kw):
+            _win_calls.append(kw)
+            return [today_ev, old_ev, amb_a, amb_b, upcoming_ev]
+        bz.fetch_finished_events = _fake_ff
         n = dp.settle_finished()
+        db.session.expire_all()
+        _exp_from = (now - timedelta(days=8)).strftime('%Y-%m-%d')
+        check('按待结算注单窗口拉赛果（覆盖 6 天前的旧注单，而非固定近 7 天）',
+              bool(_win_calls) and _win_calls[0].get('date_from') <= _exp_from
+              and _win_calls[0].get('limit', 0) >= 4000,
+              _win_calls[:1])
         db.session.expire_all()
 
         t = BtBet.query.filter_by(match_id='周一201').first()
@@ -255,7 +278,7 @@ def main():
         requests.get = _fake_get
         _orig_fetch = bz.fetch_finished_events
         _name_events = [ev_204, ev_205a, ev_205b, ev_205c, ev_206]
-        bz.fetch_finished_events = lambda date_from=None, date_to=None, limit=400: list(_name_events)
+        bz.fetch_finished_events = lambda date_from=None, date_to=None, limit=400, **kw: list(_name_events)
         try:
             st = dp.backfill_halftime(days=90, limit=400)
             db.session.expire_all()
@@ -356,7 +379,7 @@ def main():
         db.session.add(BtBet(match_id='周一299', home_team='壬队', away_team='癸队', play_type='1X2',
                              pick='H', odds=1.9, stake=1.0, jingcai=True, created_at=now6))
         db.session.commit()
-        bz.fetch_finished_events = lambda: [_amb1, _amb2]
+        bz.fetch_finished_events = lambda **kw: [_amb1, _amb2]
         st8 = dp.settle_finished(return_stats=True)
         db.session.expire_all()
         _b8 = BtBet.query.filter_by(match_id='周一299').first()

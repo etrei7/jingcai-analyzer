@@ -410,9 +410,47 @@ def is_finished_event(ev):
     return False
 
 
+def _settle_window(pending_q, max_days=45, now=None):
+    """结算需要拉取的已完赛列表日期窗口：覆盖所有待结算注单的创建日期。
+
+    以前固定只拉「近 7 天」，积压超过一周的注单永远匹配不到赛果；
+    这里按待结算注单最早创建日期向前留 2 天余量（UTC vs 竞彩销售日差），
+    并设 max_days 上限防止极端旧数据把窗口拉得过大（v2 分页有总量限制）。
+    """
+    now = now or datetime.now(timezone.utc)
+    today = now.strftime('%Y-%m-%d')
+    dates = []
+    for b in pending_q:
+        ca = getattr(b, 'created_at', None)
+        if isinstance(ca, datetime):
+            if ca.tzinfo is not None:
+                ca = ca.astimezone(timezone.utc).replace(tzinfo=None)
+            dates.append(ca)
+        elif isinstance(ca, str) and ca.strip():
+            try:
+                dates.append(datetime.strptime(ca.strip()[:19], '%Y-%m-%d %H:%M:%S'))
+            except Exception:
+                pass
+    if not dates:
+        return (now - timedelta(days=7)).strftime('%Y-%m-%d'), today
+    earliest = min(dates) - timedelta(days=2)
+    floor = now.replace(tzinfo=None) - timedelta(days=max_days)
+    if earliest < floor:
+        earliest = floor
+    # 上界：最晚注单创建日 + 2 天（UTC 日期差），但不超过今天+1 天；
+    # 避免待结算集中在较早日期时把整段到今天的海量全球赛果都翻一遍。
+    latest = max(dates) + timedelta(days=2)
+    cap = now.replace(tzinfo=None) + timedelta(days=1)
+    if latest > cap:
+        latest = cap
+    if latest < earliest:
+        latest = earliest
+    return earliest.strftime('%Y-%m-%d'), latest.strftime('%Y-%m-%d')
+
+
 def settle_finished(return_stats=False):
     """赛后结算（高覆盖）：构建「事件ID + 队名」双索引的赛果表，按ID优先、队名兜底回填。
-    - 已完赛列表 fetch_finished_events（近7天）覆盖大多数场次；
+    - 已完赛列表 fetch_finished_events（按待结算注单的日期窗口分页拉取）覆盖大多数场次；
     - 待结算的数字事件ID再逐个补查（列表可能不含）；
     - 竞彩编号场次（无 Bzzoiro ID）靠队名规约匹配，闭环样本。
 
@@ -458,11 +496,12 @@ def settle_finished(return_stats=False):
             if h and a:
                 name_idx.setdefault((h, a), []).append(ev)
 
-        # 1) 已完赛列表
-        for _ev in fetch_finished_events():
-            _add_ev(_ev)
-
+        # 1) 已完赛列表：按待结算注单的创建日期窗口拉取（覆盖积压旧注单，
+        #    避免固定近 7 天导致早于一周的待结算永远匹配不到赛果）
         pending_q = BtBet.query.filter_by(settled_at=None).all()
+        win_from, win_to = _settle_window(pending_q)
+        for _ev in fetch_finished_events(date_from=win_from, date_to=win_to, limit=4000):
+            _add_ev(_ev)
         settled = 0
         skipped = 0
 
@@ -494,7 +533,7 @@ def settle_finished(return_stats=False):
                 pass
             return eid, None
 
-        todo = [e for e in eids if e not in results][:120]
+        todo = [e for e in eids if e not in results][:240]
         if todo:
             try:
                 from concurrent.futures import ThreadPoolExecutor

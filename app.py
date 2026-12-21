@@ -554,9 +554,23 @@ def analyze_data():
                         'error': '分析服务内部错误，请稍后重试（已记录日志）'}), 500
 
 
+def _analyze_payload(raw):
+    """兼容两种请求体：{"jingcai_matches": [...]} 或直接传数组 [...]。
+
+    2026-11-30 线上事故：另一台电脑的脚本直接把场次数组当 body POST 过来，
+    旧代码 `data = request.get_json() or {}` 后立刻 data.get(...) 抛
+    AttributeError: 'list' object has no attribute 'get'，线上 500。
+    """
+    if isinstance(raw, list):
+        return {'jingcai_matches': raw}
+    if isinstance(raw, dict):
+        return raw
+    return {}
+
+
 def _analyze_data_impl():
     _T0 = time.monotonic()
-    data = request.get_json(silent=True) or {}
+    data = _analyze_payload(request.get_json(silent=True))
 
     # 路径1：竞彩官方数据直接分析
     jc_matches = data.get('jingcai_matches', [])
@@ -945,25 +959,39 @@ Allow: /
 """.strip()
 
 
+@app.route('/ping')
+def ping():
+    """最轻量的存活探针：不碰数据库、不发外网。"""
+    return jsonify({'pong': True, 'time': datetime.now().strftime('%H:%M:%S')})
+
+
 @app.route('/health')
 def health():
-    """健康检查：除存活外，还要暴露数据库可写性与关键表行数，否则"502 但其实进程活着"无法排查。"""
+    """健康检查。默认只读缓存/内存，绝不在 handler 里做重活（PA 免费版单 worker）。
+
+    需要看库行数用 ?db=1；需要真实探测上游用 ?deep=1（api_probe 自带 600s 缓存）。
+    2026-11-30 事故：旧 /health 每次都 SELECT 计数 + api_probe(6s) + intl_debug(2x12s)，
+    单 worker 上被监控自己打满，表现为整站 20s+ 无响应。
+    """
     info = {'status': 'ok', 'time': datetime.now().strftime('%Y-%m-%d %H:%M:%S')}
-    try:
-        from sqlalchemy import text
-        with db.engine.connect() as conn:
-            conn.execute(text('SELECT 1'))
-        info['db'] = 'ok'
-    except Exception as e:
-        info['status'] = 'degraded'
-        info['db'] = 'error: %s' % str(e)[:200]
-    try:
-        from backtest_models import BtBet
-        info['bt_bets'] = BtBet.query.count()
-        info['bt_bets_settled'] = BtBet.query.filter(BtBet.settled_at.isnot(None)).count()
-    except Exception as e:
-        info['status'] = 'degraded'
-        info['bt_bets'] = 'error: %s' % str(e)[:120]
+    _db_deep = (request.args.get('db') == '1')
+    info['db_checked'] = _db_deep
+    if _db_deep:
+        try:
+            from sqlalchemy import text
+            with db.engine.connect() as conn:
+                conn.execute(text('SELECT 1'))
+            info['db'] = 'ok'
+        except Exception as e:
+            info['status'] = 'degraded'
+            info['db'] = 'error: %s' % str(e)[:200]
+        try:
+            from backtest_models import BtBet
+            info['bt_bets'] = BtBet.query.count()
+            info['bt_bets_settled'] = BtBet.query.filter(BtBet.settled_at.isnot(None)).count()
+        except Exception as e:
+            info['status'] = 'degraded'
+            info['bt_bets'] = 'error: %s' % str(e)[:120]
     try:
         import os as _os
         info['instance_writable'] = _os.access(app.instance_path, _os.W_OK)
@@ -974,16 +1002,18 @@ def health():
         info['maintenance'] = maintenance.status()
     except Exception:
         pass
+    deep = (request.args.get('deep') == '1')
+    info['deep'] = deep
     try:
         import bizzoiro_client
-        _bz_info = bizzoiro_client.api_probe()
-        info['bzzoiro'] = _bz_info
-        info['bizzoiro'] = _bz_info
-        info['intl_odds'] = bizzoiro_client.intl_debug()
         info['enrich'] = bizzoiro_client.enrich_state()
+        if deep:
+            info['bzzoiro'] = bizzoiro_client.api_probe()
+            info['intl_odds'] = bizzoiro_client.intl_debug()
+        else:
+            info['bzzoiro'] = bizzoiro_client.probe_cached()
     except Exception as e:
-        info['bzzoiro'] = {'ok': False, 'error': 'probe crashed: ' + str(e)[:200]}
-        info['bizzoiro'] = info['bzzoiro']
+        info['bzzoiro'] = {'error': str(e)[:120]}
     return jsonify(info)
 
 

@@ -39,6 +39,7 @@ TEAM_NAME_CN = {
     'Getafe': '赫塔费', 'Getafe CF': '赫塔费',
     'Celta Vigo': '维戈塞尔塔', 'RC Celta': '维戈塞尔塔',
     'Rayo Vallecano': '巴列卡诺',
+    'Málaga CF': '马拉加', 'Malaga CF': '马拉加', 'Málaga': '马拉加', 'Malaga': '马拉加',
     'Mallorca': '马洛卡', 'RCD Mallorca': '马洛卡',
     'Alaves': '阿拉维斯', 'Deportivo Alavés': '阿拉维斯',
     'Las Palmas': '拉斯帕尔马斯', 'UD Las Palmas': '拉斯帕尔马斯',
@@ -59,19 +60,21 @@ TEAM_NAME_CN = {
     'SC Freiburg': '弗赖堡', 'Freiburg': '弗赖堡',
     'VfL Wolfsburg': '沃尔夫斯堡', 'Wolfsburg': '沃尔夫斯堡',
     'Borussia Mönchengladbach': '门兴格拉德巴赫', 'Borussia M.Gladbach': '门兴格拉德巴赫', 'Mönchengladbach': '门兴格拉德巴赫',
+    "Borussia M'gladbach": '门兴格拉德巴赫',
     'VfB Stuttgart': '斯图加特', 'Stuttgart': '斯图加特',
     'TSG Hoffenheim': '霍芬海姆', 'Hoffenheim': '霍芬海姆',
     '1. FC Union Berlin': '柏林联合', 'Union Berlin': '柏林联合',
     'FC Augsburg': '奥格斯堡', 'Augsburg': '奥格斯堡',
     'Werder Bremen': '云达不来梅', 'SV Werder Bremen': '云达不来梅',
     '1. FC Heidenheim': '海登海姆', 'Heidenheim': '海登海姆',
-    'FSV Mainz 05': '美因茨', 'Mainz 05': '美因茨', 'Mainz': '美因茨',
+    'FSV Mainz 05': '美因茨', '1. FSV Mainz 05': '美因茨', 'Mainz 05': '美因茨', 'Mainz': '美因茨',
     'VfL Bochum': '波鸿', 'Bochum': '波鸿',
     'FC Köln': '科隆', '1. FC Köln': '科隆', 'Cologne': '科隆',
     'Darmstadt 98': '达姆施塔特', 'SV Darmstadt 98': '达姆施塔特',
     'Hertha BSC': '柏林赫塔', 'Hertha Berlin': '柏林赫塔',
     'Schalke 04': '沙尔克04', 'FC Schalke 04': '沙尔克04',
     'Hamburger SV': '汉堡',
+    'SV 07 Elversberg': '埃尔沃斯堡', 'SV Elversberg': '埃尔沃斯堡', 'Elversberg': '埃尔沃斯堡',
 
     # ===== 意甲 =====
     'Inter Milan': '国际米兰', 'FC Internazionale': '国际米兰', 'Internazionale': '国际米兰',
@@ -105,6 +108,7 @@ TEAM_NAME_CN = {
     'Monaco': '摩纳哥', 'AS Monaco': '摩纳哥',
     'Marseille': '马赛', 'Olympique Marseille': '马赛',
     'Lyon': '里昂', 'Olympique Lyonnais': '里昂',
+    'Nancy': '南锡', 'AS Nancy': '南锡', 'AS Nancy Lorraine': '南锡',
     'Nice': '尼斯', 'OGC Nice': '尼斯',
     'Lille': '里尔', 'LOSC Lille': '里尔',
     'Rennes': '雷恩', 'Stade Rennais': '雷恩', 'Stade Rennais FC': '雷恩',
@@ -209,7 +213,8 @@ TEAM_NAME_CN = {
     'Heracles Almelo': '赫拉克勒斯',
     'Willem II': '威廉二世',
     'FC Volendam': '福伦丹',
-    'Excelsior': '精英',
+    'Excelsior': 'SBV精英', 'SBV Excelsior': 'SBV精英',
+    'ADO Den Haag': '海牙', 'Den Haag': '海牙',
     'Almere City': '阿尔梅勒城', 'Almere City FC': '阿尔梅勒城',
     'NAC Breda': '布雷达',
 
@@ -480,6 +485,8 @@ TEAM_NAME_CN = {
     'Wrexham': '雷克瑟姆', 'Wrexham AFC': '雷克瑟姆',
     'Barnsley': '巴恩斯利', 'Barnsley FC': '巴恩斯利',
     'Guiseley': '吉斯利', 'Guiseley AFC': '吉斯利',
+    'Coventry City': '考文垂', 'Coventry': '考文垂',
+    'Hull City': '赫尔城', 'Hull': '赫尔城',
 
     # ===== 欧战 =====
     'Sabah FK': '萨巴赫',
@@ -834,4 +841,3 @@ TEAM_NAME_CN = {
     'FC Luzern': '卢塞恩',
     'FC Sion': '锡永',
 }
-

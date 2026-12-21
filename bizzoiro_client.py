@@ -5,7 +5,7 @@ from team_names import TEAM_NAME_CN
 
 logger = logging.getLogger(__name__)
 
-BASE_URL = os.environ.get('BZZOIRO_BASE_URL', 'https://sports.bzzoiro.com/api')
+BASE_URL = os.environ.get('BZZOIRO_BASE_URL', 'https://sports.bzzoiro.com/api/v2')
 API_KEY = os.environ.get('BZZOIRO_API_KEY', '')
 
 LEAGUE_NAME_MAP = {
@@ -82,6 +82,16 @@ def _headers():
 
 
 _PROBE = {'ts': 0.0, 'ok': None, 'code': None, 'error': None, 'key': bool(API_KEY)}
+
+
+def probe_cached():
+    """只回读上一次 api_probe 的结果，绝不发网络。/health 默认走这里。"""
+    import time as _t
+    p = dict(_PROBE)
+    p['cached'] = True
+    ts = p.get('ts') or 0.0
+    p['age_sec'] = round(_t.time() - ts, 1) if ts else None
+    return p
 
 
 def api_probe(max_age=600):
@@ -556,7 +566,7 @@ def fetch_events(date_from=None, date_to=None, limit=15):
         date_to = (datetime.now(timezone.utc) + timedelta(days=2)).strftime('%Y-%m-%d')
 
     url = f'{BASE_URL}/events/'
-    params = {'date_from': date_from, 'date_to': date_to, 'status': 'notstarted'}
+    params = {'date_from': date_from, 'date_to': date_to, 'status': 'upcoming'}
 
     try:
         resp = requests.get(url, headers=_headers(), params=params, timeout=20)
@@ -587,8 +597,13 @@ def fetch_events(date_from=None, date_to=None, limit=15):
     except Exception as e:
         logger.warning(f'[Bzzoiro] fetch_events: {e}')
         return []
-def fetch_finished_events(date_from=None, date_to=None, limit=400):
-    """拉取已完赛事件（含比分），供历史预测/回测按队名匹配结算。默认近 7 天。"""
+def fetch_finished_events(date_from=None, date_to=None, limit=400, timeout=25):
+    """拉取已完赛事件（含比分），供历史预测/回测按队名匹配结算。默认近 7 天。
+
+    Bzzoiro v2 的 /events/ 列表是分页的（每页上限 200 条，next 里给 offset），
+    单次请求拿不到整个日期窗口。这里按 offset 翻页直到拿够 limit 条或没有下一页；
+    中途某一页失败时返回已经拿到的部分（不丢已拉到的赛果）。
+    """
     if not API_KEY:
         return []
     if date_from is None:
@@ -596,18 +611,50 @@ def fetch_finished_events(date_from=None, date_to=None, limit=400):
     if date_to is None:
         date_to = datetime.now(timezone.utc).strftime('%Y-%m-%d')
     url = f'{BASE_URL}/events/'
-    params = {'date_from': date_from, 'date_to': date_to, 'status': 'finished'}
+    out, seen, offset = [], set(), 0
     try:
-        resp = requests.get(url, headers=_headers(), params=params, timeout=20)
-        resp.raise_for_status()
-        results = resp.json().get('results', [])
-        if not isinstance(results, list):
-            results = []
-        logger.info(f'[Bzzoiro] {len(results)} 场已完赛')
-        return results[:limit]
+        while len(out) < limit:
+            page = min(200, limit - len(out))
+            params = {'date_from': date_from, 'date_to': date_to, 'status': 'finished',
+                      'limit': page, 'offset': offset}
+            # v2 偶发单页慢/超时：同一页重试一次，仍失败就用已经拿到的部分
+            data = None
+            last_err = None
+            for _attempt in range(2):
+                try:
+                    resp = requests.get(url, headers=_headers(), params=params, timeout=timeout)
+                    resp.raise_for_status()
+                    data = resp.json()
+                    break
+                except Exception as _e:
+                    last_err = _e
+                    data = None
+                    if _attempt == 0:
+                        time.sleep(1.0)
+            if data is None:
+                raise last_err
+            results = data.get('results', []) if isinstance(data, dict) else data
+            if not isinstance(results, list) or not results:
+                break
+            added = 0
+            for ev in results:
+                if not isinstance(ev, dict):
+                    continue
+                eid = str(ev.get('id') or '')
+                if eid and eid in seen:
+                    continue
+                if eid:
+                    seen.add(eid)
+                out.append(ev)
+                added += 1
+            if len(results) < page or added == 0:
+                break
+            offset += len(results)
+        logger.info(f'[Bzzoiro] {len(out)} 场已完赛')
+        return out[:limit]
     except Exception as e:
         logger.warning(f'[Bzzoiro] fetch_finished_events: {e}')
-        return []
+        return out[:limit]
 
 
 # ===== 真实历史交锋 + 近况（从已完赛事件计算，带缓存） =====
@@ -627,7 +674,11 @@ def _fnorm(s):
 
 
 def _load_finished_events():
-    """拉取近 240 天已完赛事件（带 6h 缓存）。返回原始 events 列表。"""
+    """拉取历史已完赛事件（带 6h 缓存）。返回原始 events 列表。
+
+    v2 列表按页返回（上限 200/页），240 天窗口改为近 45 天 + 分页 600 条；
+    timeout 放宽到 8s 以免多页翻页被误杀。
+    """
     import time as _time
     with _finished_lock:
         if _finished_cache['events'] is not None and (_time.time() - _finished_cache['ts']) < _FINISHED_TTL:
@@ -635,16 +686,11 @@ def _load_finished_events():
     if not API_KEY:
         return []
     try:
-        today = datetime.now(timezone.utc).strftime('%Y-%m-%d')
-        date_from = (datetime.now(timezone.utc) - timedelta(days=240)).strftime('%Y-%m-%d')
-        url = f'{BASE_URL}/events/'
-        resp = requests.get(url, headers=_headers(), params={
-            'date_from': date_from, 'date_to': today, 'status': 'finished', 'limit': 500
-        }, timeout=6)
-        resp.raise_for_status()
-        results = resp.json().get('results', [])
-        if not isinstance(results, list):
-            results = []
+        today = datetime.now(timezone.utc)
+        results = fetch_finished_events(
+            date_from=(today - timedelta(days=45)).strftime('%Y-%m-%d'),
+            date_to=today.strftime('%Y-%m-%d'),
+            limit=600, timeout=15) or []
         with _finished_lock:
             _finished_cache['events'] = results
             _finished_cache['ts'] = _time.time()
