@@ -1,5 +1,5 @@
 """预测历史追踪系统：记录每次推荐并追踪命中率"""
-import json, os, logging
+import json, os, logging, re
 from datetime import datetime, timezone, timedelta
 
 logger = logging.getLogger(__name__)
@@ -48,10 +48,26 @@ def _match_dedup_key(m):
     return f'{home}|{away}|{league}|{time}'
 
 
+_WEEKLY_ID_RE = re.compile(r'^周[一二三四五六日天]\d+$')
+
+
+def _is_unique_event_id(eid):
+    """raw_event_id 是否可用于跨周去重。
+
+    竞彩编号（周一001 这类）每周复用，老记录里把竞彩编号存成 raw_event_id 后，
+    每个周一的新场次都会和 8 月的老记录撞 id，被误判为"已保存"而永远不再入档
+    （2026-12-04 之后推荐历史 769 条不再增长即此原因）。这类 id 不参与去重，
+    同场次由 _dedup_key（球队+联赛+时间）兜底。
+    """
+    s = str(eid or '')
+    return bool(s) and not _WEEKLY_ID_RE.match(s)
+
+
 def save_predictions(matches):
     """保存本次推荐预测到历史记录，去重已有记录（按跨数据源统一键 + raw_event_id）"""
     hist = _load_history()
-    existing_ids = {p.get('raw_event_id') for p in hist['predictions'] if p.get('raw_event_id')}
+    existing_ids = {p.get('raw_event_id') for p in hist['predictions']
+                    if _is_unique_event_id(p.get('raw_event_id'))}
     existing_keys = {p.get('_dedup_key') for p in hist['predictions'] if p.get('_dedup_key')}
     today = datetime.now(CST).strftime('%Y-%m-%d')
 
@@ -64,7 +80,7 @@ def save_predictions(matches):
         # 优先用统一键去重，兜底用 raw_event_id
         if dkey and dkey in existing_keys:
             continue
-        if eid and eid in existing_ids:
+        if eid and _is_unique_event_id(eid) and eid in existing_ids:
             continue
         pred = {
             'match_id': m.get('match_id', ''),
@@ -85,7 +101,8 @@ def save_predictions(matches):
             'hit': None,
         }
         hist['predictions'].append(pred)
-        existing_ids.add(eid)
+        if _is_unique_event_id(eid):
+            existing_ids.add(eid)
         if dkey:
             existing_keys.add(dkey)
         added += 1
