@@ -493,6 +493,31 @@ def get_data(force=False, ttl=None, max_wait=None):
     return None
 
 
+def build_snapshot():
+    """同步构建一次 payload 并写入推荐历史（供每日定时快照任务调用）。
+
+    背景：推荐历史 predictions_history.json 只在「有人访问 /api/data 构建缓存」
+    或「调用 /api/analyze」时写入；一整天没人访问的话，当天推荐就不会留档
+    （2026-11-25 全天零请求 → 历史里缺了 11-25）。PA Scheduled Task 每天调用一次
+    本函数，保证每天都有一份当日推荐快照，不再依赖访客。
+    调用方需已进入 Flask app context（_build_payload → save_predictions 需要）。
+    模拟/降级数据不会写入历史，也不会覆盖已有真实缓存。
+    """
+    payload = _build_payload()
+    try:
+        if _is_fallback(payload):
+            logger.warning('[cache] 定时快照是模拟/降级数据，不覆盖缓存、不写历史')
+        else:
+            _cache['data'] = {'ts': now(), 'payload': payload}
+            try:
+                _save_snapshot(payload)
+            except Exception as _e:
+                logger.warning('[cache] 定时快照落盘失败: %s', _e)
+    except Exception as e:
+        logger.warning('[cache] 定时快照保存失败: %s', e)
+    return payload
+
+
 def _build_payload_with_timeout(timeout=15):
     """在独立线程构建 payload，超时则返回降级 payload（避免阻塞请求）。"""
     result = {'payload': None, 'done': False}

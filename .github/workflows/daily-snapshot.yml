@@ -1,0 +1,44 @@
+name: daily-snapshot
+
+# 推荐历史（predictions_history.json）只在有人访问 /api/data 构建缓存或调用 /api/analyze 时写入。
+# PythonAnywhere 免费账号没有 Scheduled Tasks（POST /schedule/ → 403），所以用 GitHub Actions 的
+# 定时任务每天访问一次 /api/data：唤醒 web app → 构建当日缓存 → save_predictions 留档。
+# 这样即使一整天没有访客，当天也有一份推荐快照（2026-11-25 就因为全天零请求而缺失）。
+on:
+  schedule:
+    - cron: '0 3 * * *'   # UTC 03:00 = 北京时间 11:00，当日竞彩场次已开售
+    - cron: '0 11 * * *'  # UTC 11:00 = 北京时间 19:00，晚间场次补充一份
+  workflow_dispatch:       # 支持手动触发补快照
+
+concurrency:
+  group: daily-snapshot
+  cancel-in-progress: false
+
+jobs:
+  snapshot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Warm cache via /api/data (writes today's recommendation history)
+        run: |
+          code=$(curl -sS --retry 2 --retry-delay 15 --retry-all-errors --max-time 180 \
+            -o /tmp/data.json -w '%{http_code}' \
+            'https://ls7.pythonanywhere.com/api/data')
+          echo "HTTP $code, $(wc -c < /tmp/data.json) bytes"
+          python3 - "$code" <<'PY'
+          import json, sys
+          code = sys.argv[1]
+          d = json.load(open('/tmp/data.json', encoding='utf-8'))
+          payload = d.get('payload') or d
+          stats = payload.get('stats') or {}
+          matches = payload.get('matches') or []
+          recs = payload.get('recommendations') or []
+          print('source=%s matches=%d recommendations=%d update_time=%s' % (
+              stats.get('source'), len(matches), len(recs), stats.get('update_time')))
+          if code != '200' or stats.get('source') in (None, '', '模拟数据'):
+              raise SystemExit('snapshot failed: http=%s source=%s' % (code, stats.get('source')))
+          PY
+      - name: Check /health
+        run: |
+          curl -sS --retry 2 --retry-delay 10 --retry-all-errors --max-time 60 \
+            'https://ls7.pythonanywhere.com/health' | head -c 600; echo
