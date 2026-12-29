@@ -336,6 +336,20 @@ python preflight_push.py --files app.py,analysis.py,AGENTS.md
 `pa_upload.py --reload` 是整文件覆盖上传，同样先过 preflight（至少对 `app.py`、`analysis.py` 跑一遍），
 避免把刚被合并掉的旧版本又推回线上。
 
+### 免费版「空闲后访问卡死 499」与自愈（2026-12-29 追加）
+
+- 症状：站点空闲一段时间后，外网请求 499（约 180s 后断开，access.log `response-time≈180`），
+  而 error.log 里 APScheduler 的定时日志照常每 15/30 分钟在打（worker 还活着），Flask 内没有任何请求日志；
+  `/ping`、`/health`、首页全部超时。2026-12-21 / 12-28 / 12-29 都是同一种（PA 平台侧问题，不是我们的代码）。
+- 恢复：到 PA **Web → Reload**，或
+  `POST https://www.pythonanywhere.com/api/v0/user/LS7/webapps/ls7.pythonanywhere.com/reload/`
+  （header `Authorization: Token <PA token>`）→ 约 30~60s 后恢复；reload 若回 409 `slow_startup_error` 再 POST 一次即可。
+- 自愈：GitHub Actions 的 `site-watchdog`（每 3 小时，cron `30 */3 * * *`）与 `daily-snapshot` 都会先跑
+  `tools/ci_ensure_awake.sh`：`/api/data` 探活失败 → 调 PA reload API → 再探活。
+  token 存在仓库 Secret `PA_API_TOKEN` 里（**不要写进代码或仓库**）。
+- GH Actions 的 schedule 实测经常延迟数小时（曾延迟 8 小时才跑），所以自愈不是即时的；
+  用户报「打不开」时先手动 reload 最快。
+
 
 ## 资金曲线 / CLV / 写接口鉴权（2026-12-03 追加）
 

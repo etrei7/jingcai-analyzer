@@ -17,28 +17,31 @@ concurrency:
 jobs:
   snapshot:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 20
+    env:
+      SITE: https://ls7.pythonanywhere.com
+      PA_USER: LS7
+      PA_DOMAIN: ls7.pythonanywhere.com
     steps:
-      - name: Warm cache via /api/data (writes today's recommendation history)
+      - uses: actions/checkout@v4
+      - name: Ensure site is awake (auto-reload via PA API if wedged)
+        env:
+          PA_API_TOKEN: ${{ secrets.PA_API_TOKEN }}
+        run: bash tools/ci_ensure_awake.sh
+      - name: Validate the payload is real (not the simulated fallback)
         run: |
-          code=$(curl -sS --retry 2 --retry-delay 15 --retry-all-errors --max-time 180 \
-            -o /tmp/data.json -w '%{http_code}' \
-            'https://ls7.pythonanywhere.com/api/data')
-          echo "HTTP $code, $(wc -c < /tmp/data.json) bytes"
-          python3 - "$code" <<'PY'
-          import json, sys
-          code = sys.argv[1]
+          python3 - <<'PY'
+          import json
           d = json.load(open('/tmp/data.json', encoding='utf-8'))
           payload = d.get('payload') or d
           stats = payload.get('stats') or {}
-          matches = payload.get('matches') or []
-          recs = payload.get('recommendations') or []
           print('source=%s matches=%d recommendations=%d update_time=%s' % (
-              stats.get('source'), len(matches), len(recs), stats.get('update_time')))
-          if code != '200' or stats.get('source') in (None, '', '模拟数据'):
-              raise SystemExit('snapshot failed: http=%s source=%s' % (code, stats.get('source')))
+              stats.get('source'), len(payload.get('matches') or []),
+              len(payload.get('recommendations') or []), stats.get('update_time')))
+          if stats.get('source') in (None, '', '模拟数据'):
+              raise SystemExit('snapshot failed: simulated fallback (no real match data at this hour)')
           PY
       - name: Check /health
         run: |
-          curl -sS --retry 2 --retry-delay 10 --retry-all-errors --max-time 60 \
+          curl -sS --retry 2 --retry-delay 10 --max-time 60 \
             'https://ls7.pythonanywhere.com/health' | head -c 600; echo

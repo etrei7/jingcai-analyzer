@@ -1,0 +1,29 @@
+name: site-watchdog
+
+# 每 3 小时探一次站点：
+#  - 可访问（/api/data 200）：什么都不做，只是顺带把免费版 web app「叫醒」；
+#  - 不可达（PA 免费版空闲后路由卡死：访问日志 499，worker 日志却照常）：调 PythonAnywhere API 重载 web app 后重试。
+# 这里不做「是否模拟数据」的校验 —— 那个由 daily-snapshot 负责，避免非开售时段误报失败。
+on:
+  schedule:
+    - cron: '30 */3 * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: site-watchdog
+  cancel-in-progress: false
+
+jobs:
+  watchdog:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      SITE: https://ls7.pythonanywhere.com
+      PA_USER: LS7
+      PA_DOMAIN: ls7.pythonanywhere.com
+    steps:
+      - uses: actions/checkout@v4
+      - name: Probe site / auto-reload when wedged
+        env:
+          PA_API_TOKEN: ${{ secrets.PA_API_TOKEN }}
+        run: bash tools/ci_ensure_awake.sh
